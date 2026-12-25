@@ -1,0 +1,2654 @@
+"""
+Internal API -- Ontology JSON endpoints.
+
+Moved from app/frontend/ontology/routes.py during the front/back split.
+"""
+
+import asyncio
+import json
+import re
+
+from fastapi import APIRouter, Request, Depends
+
+from api.routers.internal._helpers import map_route_errors
+from back.core.errors import (
+    GoneError,
+    InfrastructureError,
+    NotFoundError,
+    OntoBricksError,
+    ValidationError,
+)
+from back.objects.session import SessionManager, get_session_manager
+from shared.config.settings import get_settings, Settings
+from back.objects.ontology import Ontology, Rules
+from back.objects.ontology.generate import GenerateWorkflow
+from back.objects.session import get_domain
+from back.core.task_manager import get_task_manager
+from back.core.helpers import (
+    get_databricks_host_and_token,
+    make_volume_file_service,
+    require_domain_llm,
+    resolve_warehouse_id,
+)
+import time
+
+from agents.serialization import serialize_agent_steps
+from back.core.industry import (
+    get_fibo_catalog,
+    get_cdisc_catalog,
+    get_fhir_catalog,
+    get_iof_catalog,
+)
+from back.core.industry.fhir import get_fhir_versions
+from back.core.logging import get_logger
+from back.core.w3c import SHACLService
+from back.core.w3c.shacl.constants import (
+    AGGREGATE_ID_PREFIX,
+    DECISION_TABLE_ID_PREFIX,
+    RULE_FAMILY_CATEGORIES,
+    SWRL_ID_PREFIX,
+    rule_check_id,
+)
+from shared.config.constants import DEFAULT_BASE_URI, DEFAULT_GRAPH_NAME
+
+router = APIRouter(prefix="/ontology", tags=["Ontology"])
+logger = get_logger(__name__)
+
+
+# ===========================================
+# Ontology CRUD API Routes
+# ===========================================
+
+
+@router.get("/load")
+async def load_ontology(session_mgr: SessionManager = Depends(get_session_manager)):
+    """Load ontology from session."""
+    domain = get_domain(session_mgr)
+    classes = domain.get_classes()
+    properties = domain.get_properties()
+    logger.debug(
+        "/ontology/load: ontology name=%s, classes=%s, properties=%s",
+        domain.ontology.get("name", ""),
+        len(classes),
+        len(properties),
+    )
+    if classes:
+        logger.debug(
+            "/ontology/load: first class=%s", classes[0].get("name", "unknown")
+        )
+
+    if Ontology.normalize_property_domain_range(
+        {"classes": classes, "properties": properties}
+    ):
+        logger.info("/ontology/load: fixed domain/range case mismatches in properties")
+        domain.ontology["properties"] = properties
+        domain.save()
+
+    ontology_name = domain.info.get("name", "").lower() or domain.ontology.get(
+        "name", ""
+    )
+    return {
+        "success": True,
+        "config": {
+            "name": ontology_name,
+            "base_uri": domain.ontology.get("base_uri", ""),
+            "description": domain.ontology.get("description", ""),
+            "classes": classes,
+            "properties": properties,
+        },
+    }
+
+
+@router.post("/save")
+async def save_ontology(
+    request: Request, session_mgr: SessionManager = Depends(get_session_manager)
+):
+    """Save ontology to session and clean up orphaned mappings."""
+    data = await request.json()
+    domain = get_domain(session_mgr)
+    return Ontology(domain).save_ontology_config_from_editor(data)
+
+
+@router.post("/reset")
+async def reset_ontology(session_mgr: SessionManager = Depends(get_session_manager)):
+    """Reset ontology, associated mappings, and design layout."""
+    domain = get_domain(session_mgr)
+    domain.reset_ontology()
+    logger.info("Ontology, mappings, and design layout reset")
+    return {"success": True, "message": "Ontology, mappings, and layout reset"}
+
+
+# ===========================================
+# Class (Entity) Management
+# ===========================================
+
+
+@router.post("/class/add")
+async def add_class(
+    request: Request, session_mgr: SessionManager = Depends(get_session_manager)
+):
+    """Add a class to the ontology."""
+    data = await request.json()
+    return Ontology(get_domain(session_mgr)).add_class(data)
+
+
+@router.post("/class/update")
+async def update_class(
+    request: Request, session_mgr: SessionManager = Depends(get_session_manager)
+):
+    """Update a class in the ontology."""
+    data = await request.json()
+    return Ontology(get_domain(session_mgr)).update_class(data)
+
+
+@router.post("/class/delete")
+async def delete_class(
+    request: Request, session_mgr: SessionManager = Depends(get_session_manager)
+):
+    """Delete a class from the ontology and its associated mappings."""
+    data = await request.json()
+    domain = get_domain(session_mgr)
+    return Ontology(domain).delete_class_by_uri(data.get("uri"))
+
+
+# ===========================================
+# Property (Relationship) Management
+# ===========================================
+
+
+@router.post("/property/add")
+async def add_property(
+    request: Request, session_mgr: SessionManager = Depends(get_session_manager)
+):
+    """Add a property (relationship) to the ontology."""
+    data = await request.json()
+    return Ontology(get_domain(session_mgr)).add_property(data)
+
+
+@router.post("/property/update")
+async def update_property(
+    request: Request, session_mgr: SessionManager = Depends(get_session_manager)
+):
+    """Update a property in the ontology."""
+    data = await request.json()
+    return Ontology(get_domain(session_mgr)).update_property(data)
+
+
+@router.post("/property/delete")
+async def delete_property(
+    request: Request, session_mgr: SessionManager = Depends(get_session_manager)
+):
+    """Delete a property from the ontology and its associated mappings."""
+    data = await request.json()
+    domain = get_domain(session_mgr)
+    return Ontology(domain).delete_property_by_uri(data.get("uri"))
+
+
+# ===========================================
+# OWL Generation & Import/Export
+# ===========================================
+
+
+@router.post("/generate-owl")
+async def generate_owl_endpoint(
+    request: Request, session_mgr: SessionManager = Depends(get_session_manager)
+):
+    """Generate OWL from ontology configuration."""
+    data = await request.json()
+    if not data:
+        raise ValidationError("No data provided")
+
+    with map_route_errors("OWL generation failed", logger):
+        domain = get_domain(session_mgr)
+        ontology_data = dict(data)
+        for key in ("rdf_extras", "label_lang"):
+            if key not in ontology_data and key in domain.ontology:
+                ontology_data[key] = domain.ontology[key]
+        constraints = data.get("constraints") or domain.constraints
+        swrl_rules = data.get("swrl_rules") or domain.swrl_rules
+        axioms = data.get("axioms") or domain.axioms
+        expressions = data.get("expressions") or domain.expressions
+        groups = data.get("groups") or domain.groups
+
+        owl_content = Ontology.generate_owl(
+            ontology_data, constraints, swrl_rules, axioms, expressions, groups
+        )
+        domain.generated["owl"] = owl_content
+        domain.save()
+
+        return {"success": True, "owl": owl_content, "format": "turtle"}
+
+
+@router.post("/import-owl")
+async def import_owl(
+    request: Request, session_mgr: SessionManager = Depends(get_session_manager)
+):
+    """Import ontology from OWL/TTL content."""
+    data = await request.json()
+    owl_content = data.get("content", "")
+    if not owl_content:
+        raise ValidationError("No OWL content provided")
+    with map_route_errors("OWL import failed", logger):
+        return Ontology(get_domain(session_mgr)).ingest_owl(
+            owl_content,
+            name_fallback_to_domain=True,
+            outcome="import",
+        )
+
+
+@router.get("/export-owl")
+async def export_owl(session_mgr: SessionManager = Depends(get_session_manager)):
+    """Export ontology to OWL/TTL format."""
+    domain = get_domain(session_mgr)
+
+    if not domain.get_classes():
+        raise NotFoundError("No ontology to export")
+
+    with map_route_errors("OWL export failed", logger):
+        owl_content = Ontology.generate_owl(
+            domain.ontology,
+            domain.constraints,
+            domain.swrl_rules,
+            domain.axioms,
+            domain.expressions,
+            domain.groups,
+        )
+        return {"success": True, "owl_content": owl_content, "format": "turtle"}
+
+
+@router.get("/get-loaded-ontology")
+async def get_loaded_ontology(
+    session_mgr: SessionManager = Depends(get_session_manager),
+):
+    """Get currently loaded ontology from session."""
+    domain = get_domain(session_mgr)
+    if domain.get_classes():
+        return {"success": True, "ontology": domain.ontology}
+    raise NotFoundError("No ontology loaded")
+
+
+@router.post("/parse-owl")
+async def parse_owl_content(
+    request: Request, session_mgr: SessionManager = Depends(get_session_manager)
+):
+    """Parse OWL content and store in session."""
+    data = await request.json()
+    owl_content = data.get("content", "")
+    if not owl_content:
+        raise ValidationError("No OWL content provided")
+    with map_route_errors("OWL parse failed", logger):
+        return Ontology(get_domain(session_mgr)).ingest_owl(
+            owl_content,
+            name_fallback_to_domain=True,
+            outcome="parse",
+        )
+
+
+@router.post("/parse-rdfs")
+async def parse_rdfs_content(
+    request: Request, session_mgr: SessionManager = Depends(get_session_manager)
+):
+    """Parse RDFS content and store in session."""
+    data = await request.json()
+    rdfs_content = data.get("content", "")
+    if not rdfs_content:
+        raise ValidationError("No RDFS content provided")
+    with map_route_errors("RDFS parse failed", logger):
+        return Ontology(get_domain(session_mgr)).apply_parsed_rdfs_to_domain(
+            rdfs_content
+        )
+
+
+@router.post("/analyze-import")
+async def analyze_import(
+    request: Request, session_mgr: SessionManager = Depends(get_session_manager)
+):
+    """Analyse OWL/RDFS content for conflicts against the current session ontology.
+
+    Read-only — the session is never mutated.  Returns a
+    :class:`~back.core.w3c.owl.ConflictReport` dict describing every
+    incoming entity as ``new``, ``duplicate``, ``uri_conflict``, or
+    ``name_conflict``.
+
+    Body: ``{ "content": "...", "format": "owl" | "rdfs" }``
+    """
+    data = await request.json()
+    content = data.get("content", "")
+    fmt = (data.get("format") or "owl").lower()
+    if not content:
+        raise ValidationError("No content provided")
+    logger.info("/ontology/analyze-import: format=%s content_len=%d", fmt, len(content))
+    with map_route_errors("Import analysis failed", logger):
+        result = Ontology(get_domain(session_mgr)).analyze_import(content, format=fmt)
+        s = result.get("report", {}).get("summary", {})
+        logger.info(
+            "/ontology/analyze-import: done — new=%s duplicates=%s conflicts=%s",
+            s.get("new"), s.get("duplicates"), s.get("conflicts"),
+        )
+        return result
+
+
+@router.post("/merge-import")
+async def merge_import(
+    request: Request, session_mgr: SessionManager = Depends(get_session_manager)
+):
+    """Append parsed OWL/RDFS content to the current session ontology.
+
+    New entities are added; duplicates are silently skipped; conflicting
+    entities are handled according to the user-supplied *resolutions* map.
+
+    Body::
+
+        {
+            "content": "...",
+            "format": "owl" | "rdfs",
+            "resolutions": {
+                "<uri_or_name>": "skip" | "overwrite" | "rename:<new_name>"
+            }
+        }
+    """
+    data = await request.json()
+    content = data.get("content", "")
+    fmt = (data.get("format") or "owl").lower()
+    resolutions = data.get("resolutions") or {}
+    if not content:
+        raise ValidationError("No content provided")
+    logger.info(
+        "/ontology/merge-import: format=%s content_len=%d resolutions=%d",
+        fmt, len(content), len(resolutions),
+    )
+    with map_route_errors("Import merge failed", logger):
+        result = Ontology(get_domain(session_mgr)).merge_parsed_owl_to_domain(
+            content,
+            resolutions,
+            format=fmt,
+        )
+        stats = result.get("stats", {})
+        logger.info(
+            "/ontology/merge-import: done — classes=%s properties=%s new=%s "
+            "duplicates_skipped=%s conflicts_resolved=%s",
+            stats.get("classes"), stats.get("properties"), stats.get("new"),
+            stats.get("duplicates_skipped"), stats.get("conflicts_resolved"),
+        )
+        return result
+
+
+# ===========================================
+# Industry Ontology Import (FIBO, CDISC, IOF)
+# ===========================================
+
+_INDUSTRY_CATALOGS = {
+    "fibo": get_fibo_catalog,
+    "cdisc": get_cdisc_catalog,
+    "iof": get_iof_catalog,
+    "fhir": get_fhir_catalog,
+}
+
+
+@router.get("/{kind}-catalog")
+async def industry_catalog(kind: str):
+    """Return a domain catalog for the given industry standard."""
+    catalog_fn = _INDUSTRY_CATALOGS.get(kind)
+    if not catalog_fn:
+        raise ValidationError(f"Unknown industry kind: {kind}")
+    return {"success": True, "catalog": catalog_fn()}
+
+
+@router.get("/fhir-versions")
+async def fhir_versions():
+    """Return the list of supported FHIR release versions."""
+    return {"success": True, "versions": get_fhir_versions()}
+
+
+@router.post("/import-{kind}")
+async def import_industry(
+    kind: str,
+    request: Request,
+    session_mgr: SessionManager = Depends(get_session_manager),
+):
+    """Fetch industry domain modules, merge, parse, and store in session.
+
+    Expects JSON body: ``{ "domains": ["FND", "BE", ...], "version": "R5" }``
+    The ``version`` field is only used by the FHIR importer; other importers ignore it.
+    """
+    if kind not in _INDUSTRY_CATALOGS:
+        raise ValidationError(f"Unknown industry kind: {kind}")
+    data = await request.json()
+    domain_keys = data.get("domains", [])
+    version = data.get("version") or None
+    domain = get_domain(session_mgr)
+    return Ontology(domain).import_industry_ontology(kind, domain_keys, version=version)
+
+
+# ===========================================
+# Legacy Constraints (kept for backward-compat)
+# ===========================================
+
+
+@router.get("/constraints/list")
+async def list_constraints(session_mgr: SessionManager = Depends(get_session_manager)):
+    """Get list of legacy constraints from session."""
+    domain = get_domain(session_mgr)
+    return {"success": True, "constraints": domain.constraints}
+
+
+# ===========================================
+# Data Quality (SHACL Shapes)
+# ===========================================
+
+
+def _selectable_rule_families(domain) -> list:
+    """List the non-SHACL rules a data quality run executes, as selectables.
+
+    Each entry mirrors a shape closely enough for the run page to render and
+    select it: the ``id`` is the same check id the run reports, so ticking one
+    here is what the run filters on.
+    """
+    ontology_dict = getattr(domain, "ontology", None)
+    if not isinstance(ontology_dict, dict):
+        ontology_dict = domain._data.get("ontology", {}) if hasattr(domain, "_data") else {}
+
+    families = (
+        (SWRL_ID_PREFIX, domain.swrl_rules or [], "SWRL Rule"),
+        (DECISION_TABLE_ID_PREFIX, ontology_dict.get("decision_tables", []), "Decision Table"),
+        (AGGREGATE_ID_PREFIX, ontology_dict.get("aggregate_rules", []), "Aggregate Rule"),
+    )
+    rules = []
+    for prefix, family, fallback in families:
+        for index, rule in enumerate(family or []):
+            if not rule.get("enabled", True):
+                continue
+            rules.append(
+                {
+                    "id": rule_check_id(prefix, rule, index),
+                    "label": rule.get("name") or f"{fallback} {index + 1}",
+                    "category": RULE_FAMILY_CATEGORIES[prefix],
+                    "family": prefix,
+                    "enabled": True,
+                }
+            )
+    return rules
+
+
+@router.get("/dataquality/list")
+async def list_shapes(
+    session_mgr: SessionManager = Depends(get_session_manager),
+    category: str = "",
+):
+    """List all SHACL data-quality shapes, optionally filtered by category.
+
+    ``rules`` carries the non-SHACL families a data quality run also executes
+    (SWRL rules, decision tables, aggregate rules) so they can be selected one
+    by one like a shape. They are kept out of ``shapes`` because the ontology
+    editor manages actual shapes only.
+    """
+    domain = get_domain(session_mgr)
+    domain.deduplicate_shacl_shapes()
+    shapes = domain.shacl_shapes
+    rules = _selectable_rule_families(domain)
+    if category:
+        shapes = [s for s in shapes if s.get("category") == category]
+        rules = [r for r in rules if r.get("category") == category]
+    return {"success": True, "shapes": shapes, "rules": rules}
+
+
+@router.post("/dataquality/save")
+async def save_shape(
+    request: Request, session_mgr: SessionManager = Depends(get_session_manager)
+):
+    """Add or update a SHACL data-quality shape."""
+    with map_route_errors("Saving SHACL shape failed", logger):
+        data = await request.json()
+        shape_data = data.get("shape", {})
+        shape_id = shape_data.get("id", "")
+
+        error = Ontology.validate_shape(shape_data)
+        if error:
+            raise ValidationError(error)
+
+        domain = get_domain(session_mgr)
+        shapes = list(domain.shacl_shapes)
+
+        is_update = bool(shape_id and any(s["id"] == shape_id for s in shapes))
+        old = next((dict(s) for s in shapes if s.get("id") == shape_id), {})
+        if is_update:
+            shapes = SHACLService.update_shape(shapes, shape_id, shape_data)
+            saved = next((s for s in shapes if s.get("id") == shape_id), shape_data)
+        else:
+            new_shape = SHACLService.create_shape(
+                category=shape_data.get("category", "conformance"),
+                target_class=shape_data.get("target_class", ""),
+                target_class_uri=shape_data.get("target_class_uri", ""),
+                property_path=shape_data.get("property_path", ""),
+                property_uri=shape_data.get("property_uri", ""),
+                shacl_type=shape_data.get("shacl_type", "sh:minCount"),
+                parameters=shape_data.get("parameters", {}),
+                severity=shape_data.get("severity", "sh:Violation"),
+                message=shape_data.get("message", ""),
+                label=shape_data.get("label", ""),
+                enabled=shape_data.get("enabled", True),
+                conditions=shape_data.get("conditions", []),
+                condition_logic=shape_data.get("condition_logic", "and"),
+            )
+            shapes.append(new_shape)
+            saved = new_shape
+
+        domain.shacl_shapes = shapes
+        _ref = shape_id or saved.get("label", "") or saved.get("target_class", "")
+        domain.record_change(
+            "shacl_updated" if is_update else "shacl_added",
+            entity_type="shacl", entity_ref=_ref,
+            summary=saved.get("label", "") or _ref,
+            meta=domain.diff_meta(old if is_update else {}, saved),
+        )
+        domain.save()
+        return {"success": True, "message": "Shape saved", "shapes": shapes}
+
+
+@router.post("/dataquality/delete")
+async def delete_shape(
+    request: Request, session_mgr: SessionManager = Depends(get_session_manager)
+):
+    """Delete a SHACL data-quality shape by id."""
+    with map_route_errors("Deleting SHACL shape failed", logger):
+        data = await request.json()
+        shape_id = data.get("id", "")
+        if not shape_id:
+            raise ValidationError("Shape id is required")
+
+        domain = get_domain(session_mgr)
+        shapes = list(domain.shacl_shapes)
+        old = next((dict(s) for s in shapes if s.get("id") == shape_id), {})
+        shapes = SHACLService.delete_shape(domain.shacl_shapes, shape_id)
+        domain.shacl_shapes = shapes
+        domain.record_change(
+            "shacl_removed", entity_type="shacl",
+            entity_ref=shape_id, summary=old.get("label") or shape_id,
+            meta=domain.diff_meta(old, {}),
+        )
+        domain.save()
+        return {"success": True, "message": "Shape deleted", "shapes": shapes}
+
+
+@router.get("/dataquality/turtle")
+async def get_shacl_turtle(session_mgr: SessionManager = Depends(get_session_manager)):
+    """Generate and return the SHACL Turtle for all shapes."""
+    with map_route_errors("SHACL Turtle generation failed", logger):
+        domain = get_domain(session_mgr)
+        turtle = Ontology.generate_shacl(
+            domain.shacl_shapes,
+            domain.ontology.get("base_uri", ""),
+        )
+        return {"success": True, "turtle": turtle}
+
+
+@router.post("/dataquality/import")
+async def import_shacl(
+    request: Request, session_mgr: SessionManager = Depends(get_session_manager)
+):
+    """Import SHACL shapes from Turtle content."""
+    with map_route_errors("SHACL import failed", logger):
+        data = await request.json()
+        turtle_content = data.get("turtle", "")
+        if not turtle_content:
+            raise ValidationError("No Turtle content provided")
+
+        svc = SHACLService()
+        imported, report = svc.import_shapes_with_report(turtle_content)
+        if not imported:
+            raise ValidationError("No valid shapes found in the provided Turtle")
+
+        domain = get_domain(session_mgr)
+        shapes = list(domain.shacl_shapes)
+        shapes.extend(imported)
+        domain.shacl_shapes = shapes
+        domain.save()
+        dropped = report.get("conditions_dropped", 0)
+        message = f"Imported {len(imported)} shapes"
+        if dropped:
+            message += f" — {dropped} lost their conditions and now apply to every instance"
+        return {
+            "success": True,
+            "message": message,
+            "shapes": shapes,
+            "imported_count": len(imported),
+            "conditions_dropped": dropped,
+        }
+
+
+@router.get("/dataquality/export")
+async def export_shacl(session_mgr: SessionManager = Depends(get_session_manager)):
+    """Download SHACL shapes as a Turtle file."""
+    from fastapi.responses import Response
+
+    domain = get_domain(session_mgr)
+    turtle = Ontology.generate_shacl(
+        domain.shacl_shapes,
+        domain.ontology.get("base_uri", ""),
+    )
+    export_name = (
+        domain._data["domain"].get("info", {}).get("name", DEFAULT_GRAPH_NAME)
+    )
+    filename = f"{export_name}_shacl_shapes.ttl"
+    return Response(
+        content=turtle,
+        media_type="text/turtle",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.post("/dataquality/migrate")
+async def migrate_constraints(
+    session_mgr: SessionManager = Depends(get_session_manager),
+):
+    """One-time migration: convert legacy constraints to SHACL shapes."""
+    with map_route_errors("SHACL migration failed", logger):
+        domain = get_domain(session_mgr)
+        legacy = domain.constraints
+        if not legacy:
+            return {
+                "success": True,
+                "message": "No legacy constraints to migrate",
+                "shapes": domain.shacl_shapes,
+            }
+
+        svc = SHACLService(base_uri=domain.ontology.get("base_uri", ""))
+        migrated = svc.migrate_legacy_constraints(
+            legacy, base_uri=domain.ontology.get("base_uri", "")
+        )
+        migrated_ids = {s["id"] for s in migrated}
+        existing = domain.shacl_shapes or []
+        manual = [s for s in existing if s.get("id", "") not in migrated_ids]
+        domain.shacl_shapes = manual + migrated
+        domain.save()
+        return {
+            "success": True,
+            "message": f"Migrated {len(migrated)} constraints to SHACL shapes",
+            "shapes": domain.shacl_shapes,
+            "migrated_count": len(migrated),
+        }
+
+
+@router.post("/dataquality/cleanup")
+async def cleanup_shapes(session_mgr: SessionManager = Depends(get_session_manager)):
+    """Remove SHACL shapes that are stale or reference excluded mapping entries.
+
+    A shape is considered stale when any of the following is true:
+
+    - Its ``target_class_uri`` is set but matches no current ontology class (by URI or name).
+    - Its ``property_uri`` is set, is not a W3C standard URI, and matches no current
+      ontology property or data-property (by URI or name).
+    - Its ``target_class_uri`` corresponds to an entity mapping entry marked ``excluded``.
+    - Its ``property_uri`` corresponds to a relationship mapping entry marked ``excluded``.
+
+    Global / structural shapes (empty ``target_class_uri``) are always kept.
+    """
+    with map_route_errors("SHACL cleanup failed", logger):
+        domain = get_domain(session_mgr)
+        classes = domain.get_classes()
+        properties = domain.get_properties()
+
+        class_uris = {c.get("uri") for c in classes if c.get("uri")}
+        class_names = {c.get("name") for c in classes if c.get("name")}
+        prop_uris = {p.get("uri") for p in properties if p.get("uri")}
+        prop_names = {p.get("name") for p in properties if p.get("name")}
+
+        for cls in classes:
+            for dp in cls.get("dataProperties", []):
+                if dp.get("uri"):
+                    prop_uris.add(dp["uri"])
+                if dp.get("name"):
+                    prop_names.add(dp["name"])
+
+        def _local_name(uri: str) -> str:
+            if not uri:
+                return ""
+            idx = max(uri.rfind("#"), uri.rfind("/"))
+            return uri[idx + 1:] if idx >= 0 else uri
+
+        # Excluded mapping URIs — index by full URI *and* local name for robust matching
+        excluded_class_uris: set = set()
+        excluded_class_locals: set = set()
+        for m in domain.get_entity_mappings():
+            if m.get("excluded") and m.get("ontology_class"):
+                oc = m["ontology_class"]
+                excluded_class_uris.add(oc)
+                excluded_class_locals.add(_local_name(oc).lower())
+
+        excluded_prop_uris: set = set()
+        excluded_prop_locals: set = set()
+        for m in domain.get_relationship_mappings():
+            if m.get("excluded") and m.get("property"):
+                p = m["property"]
+                excluded_prop_uris.add(p)
+                excluded_prop_locals.add(_local_name(p).lower())
+
+        def _is_stale(shape: dict) -> bool:
+            cls_uri = shape.get("target_class_uri", "")
+            cls_name = shape.get("target_class", "")
+            prop_uri = shape.get("property_uri", "")
+            prop_name = shape.get("property_path", "")
+
+            # Global/structural shapes — always keep
+            if not cls_uri and not cls_name:
+                return False
+
+            # Check excluded mapping entries (URI, local-name, or plain name)
+            cls_key = cls_uri or cls_name
+            if (
+                cls_key in excluded_class_uris
+                or _local_name(cls_key).lower() in excluded_class_locals
+                or cls_name.lower() in excluded_class_locals
+            ):
+                return True
+
+            if prop_uri or prop_name:
+                prop_key = prop_uri or prop_name
+                if (
+                    prop_key in excluded_prop_uris
+                    or _local_name(prop_key).lower() in excluded_prop_locals
+                    or prop_name.lower() in excluded_prop_locals
+                ):
+                    return True
+
+            # Check parameter values that reference classes (sh:class, sh:node)
+            params = shape.get("parameters", {})
+            for param_key in ("sh:class", "sh:node"):
+                ref = params.get(param_key, "")
+                if ref and (
+                    ref in excluded_class_uris
+                    or _local_name(ref).lower() in excluded_class_locals
+                ):
+                    return True
+
+            # Class no longer in ontology
+            if cls_uri not in class_uris and cls_uri not in class_names:
+                if _local_name(cls_uri) not in class_names:
+                    return True
+
+            # Property no longer in ontology (skip W3C standard URIs)
+            if prop_uri and "w3.org" not in prop_uri:
+                if (
+                    prop_uri not in prop_uris
+                    and prop_uri not in prop_names
+                    and _local_name(prop_uri) not in prop_names
+                ):
+                    return True
+
+            return False
+
+        existing = list(domain.shacl_shapes)
+        kept = [s for s in existing if not _is_stale(s)]
+        removed = len(existing) - len(kept)
+
+        domain.shacl_shapes = kept
+        domain.save()
+        return {
+            "success": True,
+            "message": f"Removed {removed} stale rule(s)",
+            "shapes": kept,
+            "removed": removed,
+        }
+
+
+@router.get("/dataquality/suggest")
+async def suggest_shapes(session_mgr: SessionManager = Depends(get_session_manager)):
+    """Auto-suggest SHACL shapes from current ontology (read-only, not persisted).
+
+    Introspects OWL classes, properties and ``domain.constraints`` to produce:
+    - completeness (sh:minCount) for class-listed data properties and OWL
+      minCardinality / cardinality / someValuesFrom restrictions
+    - cardinality (sh:maxCount) from owl:FunctionalProperty and max/exact cardinality
+    - uniqueness (sh:sparql) from owl:InverseFunctionalProperty
+    - datatype (sh:datatype) and relationship (sh:class) from property ranges
+
+    Filters out any suggestion whose id already exists in domain.shacl_shapes.
+    """
+    with map_route_errors("SHACL suggestion failed", logger):
+        domain = get_domain(session_mgr)
+        classes = domain.get_classes()
+        properties = domain.get_properties()
+        constraints = domain.constraints
+        base_uri = domain.ontology.get("base_uri", "")
+        existing_ids = {s.get("id") for s in domain.shacl_shapes}
+        all_suggestions = SHACLService.suggest_from_ontology(
+            classes, properties, base_uri, constraints=constraints
+        )
+        new_suggestions = [s for s in all_suggestions if s.get("id") not in existing_ids]
+        return {
+            "success": True,
+            "suggestions": new_suggestions,
+            "total": len(new_suggestions),
+        }
+
+
+@router.post("/dataquality/accept-suggestions")
+async def accept_suggested_shapes(
+    request: Request, session_mgr: SessionManager = Depends(get_session_manager)
+):
+    """Save selected auto-generated SHACL shapes to domain.shacl_shapes.
+
+    Only shapes whose id is not already present are added (no overwrites).
+    """
+    with map_route_errors("Accepting SHACL suggestions failed", logger):
+        data = await request.json()
+        accepted_shapes = data.get("shapes", [])
+        if not accepted_shapes:
+            raise ValidationError("No shapes provided")
+
+        domain = get_domain(session_mgr)
+        existing = list(domain.shacl_shapes)
+        existing_ids = {s.get("id") for s in existing}
+        added = 0
+        for shape in accepted_shapes:
+            if shape.get("id") in existing_ids:
+                continue
+            existing.append(shape)
+            existing_ids.add(shape.get("id"))
+            added += 1
+
+        domain.shacl_shapes = existing
+        domain.save()
+        return {
+            "success": True,
+            "message": f"Added {added} rule(s)",
+            "shapes": existing,
+            "added": added,
+        }
+
+
+# ===========================================
+# SWRL Rules Management
+# ===========================================
+
+
+@router.get("/swrl/list")
+async def list_swrl_rules(session_mgr: SessionManager = Depends(get_session_manager)):
+    """Get list of SWRL rules from session."""
+    domain = get_domain(session_mgr)
+    return {"success": True, "rules": domain.swrl_rules}
+
+
+@router.post("/swrl/save")
+async def save_swrl_rule(
+    request: Request, session_mgr: SessionManager = Depends(get_session_manager)
+):
+    """Save a SWRL rule (add or update)."""
+    with map_route_errors("Saving SWRL rule failed", logger):
+        data = await request.json()
+        rule = data.get("rule", {})
+        index = data.get("index", -1)
+
+        if not rule.get("name"):
+            raise ValidationError("Rule name is required")
+        if not rule.get("antecedent") or not rule.get("consequent"):
+            raise ValidationError("Rule antecedent and consequent are required")
+
+        domain = get_domain(session_mgr)
+        rules = domain.swrl_rules
+
+        is_update = 0 <= index < len(rules)
+        old = dict(rules[index]) if is_update else {}
+        if is_update:
+            rules[index] = rule
+        else:
+            rules.append(rule)
+
+        domain.swrl_rules = rules
+        if is_update:
+            Rules.rename_business_rule_refs(
+                domain.get_classes(), old.get("name", ""), rule.get("name", "")
+            )
+        domain.record_change(
+            "swrl_updated" if is_update else "swrl_added",
+            entity_type="swrl", entity_ref=rule.get("name", ""),
+            summary=rule.get("name", ""),
+            meta=domain.diff_meta(old, rule),
+        )
+        domain.save()
+        return {
+            "success": True,
+            "message": "SWRL rule saved successfully",
+            "rules": rules,
+        }
+
+
+@router.post("/swrl/delete")
+async def delete_swrl_rule(
+    request: Request, session_mgr: SessionManager = Depends(get_session_manager)
+):
+    """Delete a SWRL rule by index."""
+    with map_route_errors("Deleting SWRL rule failed", logger):
+        data = await request.json()
+        index = data.get("index", -1)
+        domain = get_domain(session_mgr)
+        rules = domain.swrl_rules
+
+        if not (0 <= index < len(rules)):
+            raise ValidationError("Invalid rule index")
+
+        removed = dict(rules[index]) if isinstance(rules[index], dict) else {}
+        removed_name = removed.get("name", "")
+        rules.pop(index)
+        domain.swrl_rules = rules
+        if removed_name and not any(
+            isinstance(r, dict) and r.get("name") == removed_name for r in rules
+        ):
+            Rules.drop_business_rule_refs(domain.get_classes(), removed_name)
+        domain.record_change(
+            "swrl_removed", entity_type="swrl",
+            entity_ref=removed_name, summary=removed_name,
+            meta=domain.diff_meta(removed, {}),
+        )
+        domain.save()
+        return {"success": True, "message": "SWRL rule deleted", "rules": rules}
+
+
+@router.post("/swrl/validate")
+async def validate_swrl_rule(request: Request):
+    """Validate a SWRL rule syntax."""
+    data = await request.json()
+    errors = Ontology.validate_swrl_rule(data.get("rule", {}))
+    if errors:
+        raise ValidationError("SWRL rule is invalid", detail="; ".join(str(e) for e in errors))
+    return {"success": True, "valid": True, "message": "Rule syntax is valid"}
+
+
+@router.get("/swrl/text")
+async def get_swrl_text(session_mgr: SessionManager = Depends(get_session_manager)):
+    """Serialize all SWRL rules as OntoBricks SWRL text."""
+    from back.core.reasoning.swrl.SWRLTextCodec import serialize_rules
+
+    domain = get_domain(session_mgr)
+    return {"success": True, "text": serialize_rules(domain.swrl_rules)}
+
+
+@router.get("/swrl/export")
+async def export_swrl(session_mgr: SessionManager = Depends(get_session_manager)):
+    """Download SWRL rules as an OntoBricks SWRL text file."""
+    from fastapi.responses import Response
+    from back.core.reasoning.swrl.SWRLTextCodec import serialize_rules
+
+    domain = get_domain(session_mgr)
+    text = serialize_rules(domain.swrl_rules)
+    export_name = (
+        domain._data["domain"].get("info", {}).get("name", DEFAULT_GRAPH_NAME)
+    )
+    filename = f"{export_name}_swrl_rules.swrl"
+    return Response(
+        content=text,
+        media_type="text/plain",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.post("/swrl/import")
+async def import_swrl(
+    request: Request, session_mgr: SessionManager = Depends(get_session_manager)
+):
+    """Import SWRL rules from OntoBricks SWRL text (always append)."""
+    from back.core.reasoning.swrl.SWRLTextCodec import parse_rules
+
+    with map_route_errors("SWRL import failed", logger):
+        data = await request.json()
+        text = data.get("text", "")
+        if not text or not str(text).strip():
+            raise ValidationError("No SWRL text provided")
+        try:
+            imported = parse_rules(text)
+        except ValueError as e:
+            raise ValidationError(str(e)) from e
+        if not imported:
+            raise ValidationError("No valid SWRL rules found in the provided text")
+        for rule in imported:
+            errors = Ontology.validate_swrl_rule(rule)
+            if errors:
+                raise ValidationError(
+                    f"Invalid rule '{rule.get('name', '')}': {'; '.join(errors)}"
+                )
+        domain = get_domain(session_mgr)
+        rules = list(domain.swrl_rules)
+        rules.extend(imported)
+        domain.swrl_rules = rules
+        names = [r.get("name", "") for r in imported if isinstance(r, dict)]
+        domain.record_change(
+            "swrl_added",
+            entity_type="swrl",
+            entity_ref=f"{len(imported)} imported",
+            summary=f"Imported {len(imported)} SWRL rule(s)",
+            meta=domain.diff_meta({}, {"name": ", ".join(n for n in names if n)}),
+        )
+        domain.save()
+        return {
+            "success": True,
+            "message": f"Imported {len(imported)} rules",
+            "rules": rules,
+            "imported_count": len(imported),
+        }
+
+
+# ===========================================
+# Business Rules — Generic CRUD for new rule types
+# (decision_tables, sparql_rules, aggregate_rules)
+# ===========================================
+
+_RULE_TYPES = {
+    "decision_tables": "decision_tables",
+    "sparql_rules": "sparql_rules",
+    "aggregate_rules": "aggregate_rules",
+}
+
+
+@router.get("/rules/{rule_type}/list")
+async def list_rules(
+    rule_type: str,
+    session_mgr: SessionManager = Depends(get_session_manager),
+):
+    """List rules of a given type from the ontology session."""
+    key = _RULE_TYPES.get(rule_type)
+    if not key:
+        raise ValidationError(f"Unknown rule type: {rule_type}")
+    domain = get_domain(session_mgr)
+    rules = (domain.ontology or {}).get(key, [])
+    return {"success": True, "rules": rules}
+
+
+@router.post("/rules/{rule_type}/save")
+async def save_rule(
+    rule_type: str,
+    request: Request,
+    session_mgr: SessionManager = Depends(get_session_manager),
+):
+    """Add or update a rule by index."""
+    key = _RULE_TYPES.get(rule_type)
+    if not key:
+        raise ValidationError(f"Unknown rule type: {rule_type}")
+    with map_route_errors("Saving rule failed", logger):
+        data = await request.json()
+        rule = data.get("rule", {})
+        index = data.get("index", -1)
+
+        if not rule.get("name"):
+            raise ValidationError("Rule name is required")
+
+        domain = get_domain(session_mgr)
+        rules = list((domain.ontology or {}).get(key, []))
+
+        is_update = 0 <= index < len(rules)
+        old = dict(rules[index]) if is_update else {}
+        if is_update:
+            rules[index] = rule
+        else:
+            rules.append(rule)
+
+        domain._data["ontology"][key] = rules
+        domain.record_change(
+            f"{key}_updated" if is_update else f"{key}_added",
+            entity_type=key, entity_ref=rule.get("name", ""),
+            summary=rule.get("name", ""),
+            meta=domain.diff_meta(old, rule),
+        )
+        domain.save()
+        return {"success": True, "message": "Rule saved", "rules": rules}
+
+
+@router.post("/rules/{rule_type}/delete")
+async def delete_rule(
+    rule_type: str,
+    request: Request,
+    session_mgr: SessionManager = Depends(get_session_manager),
+):
+    """Delete a rule by index."""
+    key = _RULE_TYPES.get(rule_type)
+    if not key:
+        raise ValidationError(f"Unknown rule type: {rule_type}")
+    with map_route_errors("Deleting rule failed", logger):
+        data = await request.json()
+        index = data.get("index", -1)
+
+        domain = get_domain(session_mgr)
+        rules = list((domain.ontology or {}).get(key, []))
+
+        if not (0 <= index < len(rules)):
+            raise ValidationError("Invalid rule index")
+
+        removed = dict(rules[index]) if isinstance(rules[index], dict) else {}
+        rules.pop(index)
+        domain._data["ontology"][key] = rules
+        domain.record_change(
+            f"{key}_removed",
+            entity_type=key, entity_ref=removed.get("name", ""),
+            summary=removed.get("name", ""),
+            meta=domain.diff_meta(removed, {}),
+        )
+        domain.save()
+        return {"success": True, "message": "Rule deleted", "rules": rules}
+
+
+@router.post("/rules/{rule_type}/validate")
+async def validate_rule(rule_type: str, request: Request):
+    """Validate a rule using the corresponding engine validator."""
+    key = _RULE_TYPES.get(rule_type)
+    if not key:
+        raise ValidationError(f"Unknown rule type: {rule_type}")
+
+    data = await request.json()
+    rule = data.get("rule", {})
+    errors: list = []
+
+    with map_route_errors("Rule validation failed", logger):
+        if key == "decision_tables":
+            from back.core.reasoning import DecisionTableEngine
+
+            errors = DecisionTableEngine.validate_table(rule)
+        elif key == "sparql_rules":
+            from back.core.reasoning import SPARQLRuleEngine
+
+            errors = SPARQLRuleEngine.validate_rule(rule)
+        elif key == "aggregate_rules":
+            from back.core.reasoning import AggregateRuleEngine
+
+            errors = AggregateRuleEngine.validate_rule(rule)
+
+    if errors:
+        raise ValidationError(
+            f"{rule_type.replace('_', ' ').title()} rule is invalid",
+            detail="; ".join(str(e) for e in errors),
+        )
+    return {"success": True, "valid": True, "message": "Rule is valid"}
+
+
+# ===========================================
+# Business Rules — Auto-generate via Agent
+# ===========================================
+
+# Maps each rule list to its engine validator. SWRL is validated via Ontology.
+_RULE_VALIDATORS_KEYS = ("swrl_rules", "decision_tables", "sparql_rules", "aggregate_rules")
+
+
+def _ontology_name_sets(domain) -> tuple:
+    """Return (class_names, property_names) as lowercased local-name sets.
+
+    Used to verify that generated rules only reference entities/relationships
+    that actually exist in the ontology. Property names include both object
+    properties (relationships) and datatype properties (class attributes).
+    """
+    class_names: set = set()
+    property_names: set = set()
+    for cls in domain.get_classes():
+        name = cls.get("name") or cls.get("localName")
+        if name:
+            class_names.add(name.lower())
+        for dp in cls.get("dataProperties", []) or []:
+            dp_name = dp.get("name") or dp.get("localName")
+            if dp_name:
+                property_names.add(dp_name.lower())
+    for prop in domain.get_properties():
+        name = prop.get("name") or prop.get("localName")
+        if name:
+            property_names.add(name.lower())
+    return class_names, property_names
+
+
+def _validate_business_rule(
+    key: str, rule: dict, class_names: set = None, property_names: set = None
+) -> list:
+    """Return validation errors for *rule* of the given list *key* (empty = valid).
+
+    When ``class_names`` / ``property_names`` are supplied, the rule is also
+    checked so it only references entities/relationships present in the ontology
+    (derived consequent subtypes / result classes / output columns excepted).
+    """
+    if key == "swrl_rules":
+        errors = Ontology.validate_swrl_rule(rule)
+    elif key == "decision_tables":
+        from back.core.reasoning import DecisionTableEngine
+
+        errors = DecisionTableEngine.validate_table(rule)
+    elif key == "sparql_rules":
+        from back.core.reasoning import SPARQLRuleEngine
+
+        errors = SPARQLRuleEngine.validate_rule(rule)
+    elif key == "aggregate_rules":
+        from back.core.reasoning import AggregateRuleEngine
+
+        errors = AggregateRuleEngine.validate_rule(rule)
+    else:
+        return [f"Unknown rule type: {key}"]
+
+    if class_names is not None and property_names is not None:
+        errors = errors + Ontology.rule_reference_errors(
+            key, rule, class_names, property_names
+        )
+    return errors
+
+
+def _norm_ws(value) -> str:
+    """Canonicalise a rule string for duplicate detection.
+
+    Collapses whitespace, normalises the SWRL conjunction glyph, and removes
+    spacing around commas so cosmetic formatting differences don't defeat the
+    duplicate check.
+    """
+    text = re.sub(r"\s+", " ", str(value or "")).strip().lower().replace("\u2227", "^")
+    return re.sub(r"\s*,\s*", ",", text)
+
+
+def _rule_signature(key: str, rule: dict) -> tuple:
+    """Content identity for a rule, used to skip duplicates on accept.
+
+    Two rules with the same logical content collide even if named
+    differently, so re-accepting an already-stored suggestion is a no-op.
+    """
+    if key == "swrl_rules":
+        return ("swrl", _norm_ws(rule.get("antecedent")), _norm_ws(rule.get("consequent")))
+    if key == "sparql_rules":
+        return ("sparql", _norm_ws(rule.get("query")))
+    if key == "decision_tables":
+        cols = tuple(
+            str((c or {}).get("property", "")).lower()
+            for c in rule.get("input_columns") or []
+        )
+        out = str((rule.get("output_column") or {}).get("property", "")).lower()
+        rows = json.dumps(rule.get("rows") or [], sort_keys=True, default=str)
+        return ("dt", str(rule.get("target_class", "")).lower(), cols, out, rows)
+    if key == "aggregate_rules":
+        fields = (
+            "target_class",
+            "group_by_property",
+            "aggregate_property",
+            "aggregate_function",
+            "operator",
+            "threshold",
+            "result_class",
+        )
+        return ("agg",) + tuple(str(rule.get(f, "")).lower() for f in fields)
+    return ("raw", json.dumps(rule, sort_keys=True, default=str))
+
+
+@router.post("/business-rules/generate-async")
+async def generate_business_rules_async(
+    request: Request,
+    session_mgr: SessionManager = Depends(get_session_manager),
+    settings: Settings = Depends(get_settings),
+):
+    """Start business-rules generation via ``agent_business_rules_generator``.
+
+    Proposes SWRL, decision-table, SPARQL, and aggregate rules from the live
+    ontology design and the domain's uploaded documents. Poll
+    ``GET /tasks/{task_id}`` for ``result`` containing the four candidate
+    rule lists; the user reviews and accepts them via
+    ``POST /ontology/business-rules/accept-suggestions``.
+    """
+    import threading
+
+    data = await request.json()
+    guidelines = data.get("guidelines", "")
+    options = data.get("options", {})
+    documents = data.get("documents", [])
+
+    domain = get_domain(session_mgr)
+    host, token, llm_endpoint, llm_endpoint_kind = require_domain_llm(
+        domain, settings
+    )
+    warehouse_id = resolve_warehouse_id(domain, settings)
+
+    tm = get_task_manager()
+    task = tm.create_task(
+        name="Generate Business Rules",
+        task_type="business_rules_generation",
+        steps=[
+            {"name": "init", "description": "Initializing agent"},
+            {"name": "gather", "description": "Gathering ontology design & documents"},
+            {"name": "generate", "description": "Proposing business rules with AI"},
+            {"name": "finalize", "description": "Finalizing"},
+        ],
+    )
+
+    def run_generation():
+        try:
+            tm.start_task(task.id, "Starting agent…")
+
+            def on_step(msg: str):
+                tm.update_progress(task.id, task.progress, msg)
+
+            agent_result = Ontology(domain).generate_rules_with_agent(
+                host=host,
+                token=token,
+                endpoint_name=llm_endpoint,
+                options=options,
+                guidelines=guidelines,
+                selected_docs=documents,
+                warehouse_id=warehouse_id,
+                on_step=on_step,
+            )
+
+            if not agent_result.success:
+                tm.fail_task(
+                    task.id, agent_result.error or "Agent did not produce output"
+                )
+                return
+
+            tm.advance_step(task.id, "Finalizing…")
+            tm.complete_task(
+                task.id,
+                result={
+                    "swrl_rules": agent_result.swrl_rules,
+                    "decision_tables": agent_result.decision_tables,
+                    "sparql_rules": agent_result.sparql_rules,
+                    "aggregate_rules": agent_result.aggregate_rules,
+                    "agent_steps": serialize_agent_steps(agent_result.steps),
+                    "agent_iterations": agent_result.iterations,
+                    "agent_usage": agent_result.usage,
+                },
+                message=(
+                    f"Proposed {agent_result.total_rules()} rule(s): "
+                    f"{len(agent_result.swrl_rules)} SWRL, "
+                    f"{len(agent_result.decision_tables)} decision table(s), "
+                    f"{len(agent_result.sparql_rules)} SPARQL, "
+                    f"{len(agent_result.aggregate_rules)} aggregate"
+                ),
+            )
+        except Exception as e:
+            logger.exception("Business rules async generation failed: %s", e)
+            tm.fail_task(task.id, "Business rules generation failed unexpectedly")
+
+    thread = threading.Thread(target=run_generation, daemon=True)
+    thread.start()
+
+    return {"success": True, "task_id": task.id, "message": "Agent task started"}
+
+
+@router.post("/business-rules/accept-suggestions")
+async def accept_business_rules_suggestions(
+    request: Request, session_mgr: SessionManager = Depends(get_session_manager)
+):
+    """Validate and persist the rules the user selected from the suggestions.
+
+    Body: ``{ swrl_rules: [...], decision_tables: [...], sparql_rules: [...],
+    aggregate_rules: [...] }``. Each rule is validated with its engine
+    validator; valid rules are appended to the session and saved. Invalid
+    rules are reported back (with reasons) and skipped.
+    """
+    with map_route_errors("Accepting business rule suggestions failed", logger):
+        data = await request.json()
+        domain = get_domain(session_mgr)
+
+        added: dict[str, int] = {}
+        rejected: list = []
+        duplicates: list = []
+        dirty = False
+        class_names, property_names = _ontology_name_sets(domain)
+
+        for key in _RULE_VALIDATORS_KEYS:
+            candidates = data.get(key, [])
+            if not isinstance(candidates, list) or not candidates:
+                continue
+
+            if key == "swrl_rules":
+                existing = domain.swrl_rules
+            else:
+                existing = list((domain.ontology or {}).get(key, []))
+
+            # Identity of rules already stored, so we never persist a duplicate.
+            seen = {_rule_signature(key, r) for r in existing if isinstance(r, dict)}
+
+            count = 0
+            for rule in candidates:
+                if not isinstance(rule, dict):
+                    continue
+                errors = _validate_business_rule(
+                    key, rule, class_names, property_names
+                )
+                if errors:
+                    rejected.append(
+                        {
+                            "type": key,
+                            "name": rule.get("name", "(unnamed)"),
+                            "errors": [str(e) for e in errors],
+                        }
+                    )
+                    continue
+                sig = _rule_signature(key, rule)
+                if sig in seen:
+                    duplicates.append(
+                        {"type": key, "name": rule.get("name", "(unnamed)")}
+                    )
+                    continue
+                rule.setdefault("enabled", True)
+                existing.append(rule)
+                seen.add(sig)
+                count += 1
+
+            if count:
+                dirty = True
+                added[key] = count
+                if key == "swrl_rules":
+                    domain.swrl_rules = existing
+                else:
+                    domain._data["ontology"][key] = existing
+
+        if dirty:
+            domain.save()
+
+        return {
+            "success": True,
+            "added": added,
+            "added_total": sum(added.values()),
+            "rejected": rejected,
+            "duplicates": duplicates,
+            "duplicates_total": len(duplicates),
+            "swrl_rules": domain.swrl_rules,
+            "decision_tables": (domain.ontology or {}).get("decision_tables", []),
+            "sparql_rules": (domain.ontology or {}).get("sparql_rules", []),
+            "aggregate_rules": (domain.ontology or {}).get("aggregate_rules", []),
+        }
+
+
+# ===========================================
+# Axioms Management
+# ===========================================
+
+
+@router.get("/axioms/list")
+async def list_axioms(session_mgr: SessionManager = Depends(get_session_manager)):
+    """Get list of axioms and expressions from session."""
+    domain = get_domain(session_mgr)
+    return {"success": True, "axioms": domain.axioms, "expressions": domain.expressions}
+
+
+@router.post("/axioms/save")
+async def save_axiom(
+    request: Request, session_mgr: SessionManager = Depends(get_session_manager)
+):
+    """Save an axiom or expression (add or update).
+
+    Accepts ``collection``: ``"expressions"`` or ``"axioms"`` (default).
+    """
+    with map_route_errors("Saving axiom failed", logger):
+        data = await request.json()
+        axiom = data.get("axiom", {})
+        index = data.get("index", -1)
+        collection = data.get("collection", "axioms")
+
+        if not axiom.get("type"):
+            raise ValidationError("Axiom type is required")
+
+        domain = get_domain(session_mgr)
+        if collection == "expressions":
+            items = domain.expressions
+        else:
+            items = domain.axioms
+
+        kind = "expression" if collection == "expressions" else "axiom"
+        is_update = 0 <= index < len(items)
+        old = dict(items[index]) if is_update else {}
+        if is_update:
+            items[index] = axiom
+        else:
+            items.append(axiom)
+
+        if collection == "expressions":
+            domain.expressions = items
+        else:
+            domain.axioms = items
+        _ref = axiom.get("subject") or axiom.get("type") or kind
+        domain.record_change(
+            f"{kind}_updated" if is_update else f"{kind}_added",
+            entity_type=kind, entity_ref=_ref, summary=_ref,
+            meta=domain.diff_meta(old, axiom),
+        )
+        domain.save()
+        return {
+            "success": True,
+            "message": "Axiom saved successfully",
+            "axioms": domain.axioms,
+            "expressions": domain.expressions,
+        }
+
+
+@router.post("/axioms/delete")
+async def delete_axiom(
+    request: Request, session_mgr: SessionManager = Depends(get_session_manager)
+):
+    """Delete an axiom or expression by index.
+
+    Accepts ``collection``: ``"expressions"`` or ``"axioms"`` (default).
+    """
+    with map_route_errors("Deleting axiom failed", logger):
+        data = await request.json()
+        index = data.get("index", -1)
+        collection = data.get("collection", "axioms")
+        domain = get_domain(session_mgr)
+
+        if collection == "expressions":
+            items = domain.expressions
+        else:
+            items = domain.axioms
+
+        if not (0 <= index < len(items)):
+            raise ValidationError("Invalid axiom index")
+
+        kind = "expression" if collection == "expressions" else "axiom"
+        removed = dict(items[index]) if isinstance(items[index], dict) else {}
+        items.pop(index)
+        if collection == "expressions":
+            domain.expressions = items
+        else:
+            domain.axioms = items
+        _ref = removed.get("subject") or removed.get("type") or kind
+        domain.record_change(
+            f"{kind}_removed",
+            entity_type=kind, entity_ref=_ref, summary=_ref,
+            meta=domain.diff_meta(removed, {}),
+        )
+        domain.save()
+        return {
+            "success": True,
+            "message": "Axiom deleted",
+            "axioms": domain.axioms,
+            "expressions": domain.expressions,
+        }
+
+
+@router.get("/axioms/get-by-class/{class_uri:path}")
+async def get_axioms_by_class(
+    class_uri: str, session_mgr: SessionManager = Depends(get_session_manager)
+):
+    """Get all axioms and expressions for a specific class."""
+    domain = get_domain(session_mgr)
+
+    def _matches(a):
+        return class_uri in (
+            a.get("class1"),
+            a.get("class2"),
+            a.get("className"),
+            a.get("subject"),
+        )
+
+    return {
+        "success": True,
+        "axioms": [a for a in domain.axioms if _matches(a)],
+        "expressions": [a for a in domain.expressions if _matches(a)],
+    }
+
+
+@router.get("/axioms/get-by-type/{axiom_type}")
+async def get_axioms_by_type(
+    axiom_type: str, session_mgr: SessionManager = Depends(get_session_manager)
+):
+    """Get all axioms or expressions of a specific type."""
+    domain = get_domain(session_mgr)
+    both = list(domain.axioms) + list(domain.expressions)
+    return {"success": True, "axioms": [a for a in both if a.get("type") == axiom_type]}
+
+
+# ===========================================
+# Group Management (entity groups via owl:unionOf)
+# ===========================================
+
+
+@router.get("/groups/list")
+async def list_groups(session_mgr: SessionManager = Depends(get_session_manager)):
+    """Get list of entity groups from session."""
+    domain = get_domain(session_mgr)
+    return {"success": True, "groups": domain.groups}
+
+
+@router.post("/groups/save")
+async def save_group(
+    request: Request, session_mgr: SessionManager = Depends(get_session_manager)
+):
+    """Create or update an entity group.
+
+    Body: ``{ "group": { "name", "label", "description", "color", "icon", "members": [...] }, "index": -1 }``
+    When ``index >= 0`` the group at that position is replaced; otherwise a new
+    group is appended (duplicating a name is prevented).
+    """
+    data = await request.json()
+    domain = get_domain(session_mgr)
+    groups = Ontology(domain).save_group(data.get("group", {}), data.get("index", -1))
+    return {"success": True, "message": "Group saved", "groups": groups}
+
+
+@router.post("/groups/delete")
+async def delete_group(
+    request: Request, session_mgr: SessionManager = Depends(get_session_manager)
+):
+    """Delete an entity group by index or name."""
+    data = await request.json()
+    domain = get_domain(session_mgr)
+    groups = Ontology(domain).delete_group(
+        index=data.get("index", -1), name=data.get("name", "")
+    )
+    return {"success": True, "message": "Group deleted", "groups": groups}
+
+
+@router.post("/groups/members")
+async def update_group_members(
+    request: Request, session_mgr: SessionManager = Depends(get_session_manager)
+):
+    """Add or remove members from a group.
+
+    Body: ``{ "name": "G1", "add": ["D"], "remove": ["A"] }``
+    """
+    data = await request.json()
+    domain = get_domain(session_mgr)
+    groups = Ontology(domain).update_group_members(
+        data.get("name", ""),
+        add=data.get("add", []),
+        remove=data.get("remove", []),
+    )
+    return {"success": True, "message": "Members updated", "groups": groups}
+
+
+# ===========================================
+# Dashboard Management
+# ===========================================
+
+
+@router.get("/dashboards/list")
+async def list_dashboards(
+    session_mgr: SessionManager = Depends(get_session_manager),
+    settings: Settings = Depends(get_settings),
+):
+    """Get list of available Databricks dashboards."""
+    with map_route_errors("Listing Databricks dashboards failed", logger):
+        from back.core.databricks import DatabricksClient
+
+        domain = get_domain(session_mgr)
+        host, token = get_databricks_host_and_token(domain, settings)
+
+        if not host:
+            raise ValidationError("Databricks host not configured")
+
+        from back.core.helpers import run_blocking
+
+        client = DatabricksClient(host=host, token=token)
+        dashboards = await run_blocking(client.get_dashboards)
+
+        return {"success": True, "dashboards": dashboards}
+
+
+@router.get("/dashboards/{dashboard_id}/parameters")
+async def get_dashboard_parameters(
+    dashboard_id: str,
+    session_mgr: SessionManager = Depends(get_session_manager),
+    settings: Settings = Depends(get_settings),
+):
+    """Get dashboard parameters for mapping to ontology attributes."""
+    with map_route_errors("Getting dashboard parameters failed", logger):
+        from back.core.databricks import DatabricksClient
+
+        domain = get_domain(session_mgr)
+        host, token = get_databricks_host_and_token(domain, settings)
+
+        if not host:
+            raise ValidationError("Databricks host not configured")
+
+        from back.core.helpers import run_blocking
+
+        client = DatabricksClient(host=host, token=token)
+        result = await run_blocking(client.get_dashboard_parameters, dashboard_id)
+
+        if "error" in result and result["error"]:
+            raise InfrastructureError(
+                "Failed to load dashboard parameters",
+                detail=str(result["error"]),
+            )
+
+        return {"success": True, **result}
+
+
+# ===========================================
+# Cross-Domain Bridges
+# ===========================================
+
+
+@router.get("/bridges/domains")
+async def list_bridge_domains(
+    session_mgr: SessionManager = Depends(get_session_manager),
+    settings: Settings = Depends(get_settings),
+):
+    """List registry domains available as bridge targets (excludes the current domain)."""
+    with map_route_errors("Listing bridge domains failed", logger):
+        from back.objects.registry import RegistryService
+        from back.core.helpers import run_blocking
+
+        domain = get_domain(session_mgr)
+        svc = RegistryService.from_context(domain, settings)
+        ok, details, msg = await run_blocking(svc.list_domain_details_cached)
+        if not ok:
+            raise InfrastructureError("Listing registry domains failed", detail=msg)
+
+        current_name = (domain.info.get("name") or "").strip().lower()
+        current_folder = (domain.domain_folder or "").strip().lower()
+
+        domains = [
+            p
+            for p in details
+            if p["name"].strip().lower() not in (current_name, current_folder)
+        ]
+        return {"success": True, "domains": domains, "projects": domains}
+
+
+@router.get("/bridges/domains/{domain_name}/classes")
+async def list_bridge_domain_classes(
+    domain_name: str,
+    session_mgr: SessionManager = Depends(get_session_manager),
+    settings: Settings = Depends(get_settings),
+):
+    """Load a target domain's ontology classes for bridge selection."""
+    with map_route_errors("Loading bridge domain classes failed", logger):
+        from back.objects.registry import RegistryService
+        from back.core.helpers import run_blocking
+
+        domain = get_domain(session_mgr)
+        svc = RegistryService.from_context(domain, settings)
+        ok, data, _version, msg = await run_blocking(
+            svc.load_latest_domain_data,
+            domain_name,
+        )
+        if not ok:
+            raise InfrastructureError(
+                "Loading bridge domain ontology failed", detail=msg
+            )
+
+        ontology = svc._extract_latest_ontology(data)
+        raw_classes = ontology.get("classes", [])
+
+        classes = [
+            {
+                "name": c.get("name", ""),
+                "uri": c.get("uri", ""),
+                "label": c.get("label", c.get("name", "")),
+                "emoji": c.get("emoji", "📦"),
+                "description": c.get("description", c.get("comment", "")),
+            }
+            for c in raw_classes
+            if c.get("name")
+        ]
+        return {
+            "success": True,
+            "domain": domain_name,
+            "project": domain_name,
+            "base_uri": ontology.get("base_uri", ""),
+            "classes": classes,
+        }
+
+
+# ===========================================
+# Entity import (Studio "Import entity")
+# ===========================================
+
+
+async def _load_source_ontology(domain, settings, domain_name: str):
+    """Latest-version ontology of *domain_name*; refuses the current domain."""
+    from back.objects.registry import RegistryService
+    from back.core.helpers import run_blocking
+
+    current = {
+        (domain.info.get("name") or "").strip().lower(),
+        (domain.domain_folder or "").strip().lower(),
+    }
+    if domain_name.strip().lower() in current:
+        raise ValidationError("Cannot import entities from the current domain")
+    svc = RegistryService.from_context(domain, settings)
+    ok, data, version, msg = await run_blocking(svc.load_latest_domain_data, domain_name)
+    if not ok:
+        raise InfrastructureError("Loading source domain ontology failed", detail=msg)
+    return svc._extract_latest_ontology(data), version
+
+
+@router.get("/entity-import/domains/{domain_name}/catalog")
+async def entity_import_catalog(
+    domain_name: str,
+    session_mgr: SessionManager = Depends(get_session_manager),
+    settings: Settings = Depends(get_settings),
+):
+    """Entities and relationships of another domain, flagged against the current one."""
+    with map_route_errors("Loading entity import catalog failed", logger):
+        from back.objects.ontology import EntityImport
+
+        domain = get_domain(session_mgr)
+        source, version = await _load_source_ontology(domain, settings, domain_name)
+        catalog = EntityImport.build_catalog(source, domain.ontology)
+        return {"success": True, "domain": domain_name, "version": version, **catalog}
+
+
+@router.post("/entity-import")
+async def entity_import(
+    request: Request,
+    session_mgr: SessionManager = Depends(get_session_manager),
+    settings: Settings = Depends(get_settings),
+):
+    """Copy selected entities (and their relationships) from another domain."""
+    with map_route_errors("Entity import failed", logger):
+        data = await request.json()
+        domain_name = (data.get("domain") or "").strip()
+        names = [n for n in data.get("entities") or [] if isinstance(n, str) and n]
+        if not domain_name or not names:
+            raise ValidationError("A source domain and at least one entity are required")
+        domain = get_domain(session_mgr)
+        source, version = await _load_source_ontology(domain, settings, domain_name)
+        return Ontology(domain).import_entities_from_domain(
+            source,
+            names,
+            data.get("renames") or {},
+            source_domain=domain_name,
+            source_version=version,
+        )
+
+
+# ===========================================
+# OWL File Operations (Unity Catalog)
+# ===========================================
+
+
+@router.get("/list-owl-files")
+async def list_owl_files(
+    catalog: str = None,
+    schema: str = None,
+    volume: str = None,
+    session_mgr: SessionManager = Depends(get_session_manager),
+    settings: Settings = Depends(get_settings),
+):
+    """List OWL files from Unity Catalog Volume."""
+    if not all([catalog, schema, volume]):
+        raise ValidationError("Missing required parameters")
+
+    with map_route_errors("Listing OWL files failed", logger):
+        domain = get_domain(session_mgr)
+        uc_service = make_volume_file_service(domain, settings)
+        success, files, message = uc_service.list_files(
+            catalog, schema, volume, extensions=[".ttl", ".owl", ".rdf"]
+        )
+        if not success:
+            raise InfrastructureError("Listing OWL files failed", detail=message)
+        return {"success": True, "files": files}
+
+
+@router.post("/load-owl-file")
+async def load_owl_file(
+    request: Request,
+    session_mgr: SessionManager = Depends(get_session_manager),
+    settings: Settings = Depends(get_settings),
+):
+    """Load and parse an OWL file from Unity Catalog."""
+    data = await request.json()
+    catalog, schema, volume, filename = (
+        data.get("catalog"),
+        data.get("schema"),
+        data.get("volume"),
+        data.get("filename"),
+    )
+
+    if not all([catalog, schema, volume, filename]):
+        raise ValidationError("Missing required fields")
+
+    with map_route_errors("Loading OWL file failed", logger):
+        domain = get_domain(session_mgr)
+        uc_service = make_volume_file_service(domain, settings)
+        file_path = f"/Volumes/{catalog}/{schema}/{volume}/{filename}"
+
+        success, owl_content, message = uc_service.read_file(file_path)
+        if not success:
+            raise InfrastructureError(
+                "Reading OWL file from volume failed", detail=message
+            )
+
+        return Ontology(domain).ingest_owl(
+            owl_content,
+            name_fallback_to_domain=False,
+            outcome="load_file",
+        )
+
+
+@router.post("/save-to-uc")
+async def save_ontology_to_uc(
+    request: Request,
+    session_mgr: SessionManager = Depends(get_session_manager),
+    settings: Settings = Depends(get_settings),
+):
+    """Save OWL ontology to Unity Catalog volume."""
+    from api.routers.internal._helpers import save_content_to_uc
+
+    return await save_content_to_uc(
+        request, session_mgr, settings, log_context="ontology"
+    )
+
+
+@router.post("/update-relationship-references")
+async def update_relationship_references(
+    request: Request, session_mgr: SessionManager = Depends(get_session_manager)
+):
+    """Update references when a relationship is renamed."""
+    data = await request.json()
+    old_name, new_name = data.get("old_name"), data.get("new_name")
+    if not old_name or not new_name:
+        raise ValidationError("Both old_name and new_name are required")
+    updates = Ontology(get_domain(session_mgr)).rename_relationship_references(
+        old_name, new_name
+    )
+    total = sum(updates.values())
+    return {
+        "success": True,
+        "message": f"Updated {total} references",
+        "updates": updates,
+    }
+
+
+# ===========================================
+# Wizard — ontology generation (agent_owl_generator, async task)
+# ===========================================
+
+
+@router.get("/wizard/templates")
+async def get_wizard_templates():
+    """Return the predefined wizard quick-templates."""
+    from shared.config.constants import WIZARD_TEMPLATES
+
+    return {"success": True, "templates": WIZARD_TEMPLATES}
+
+
+@router.post("/wizard/generate-async")
+async def generate_ontology_async():
+    """Removed: legacy one-shot ontology generation.
+
+    This route used to drive ``agent_owl_generator``'s deprecated
+    ``run_agent`` bridge in one unattended call, including a post-generation
+    pitfall-rewrite loop. Per the three-stage Generate design
+    (``docs/superpowers/specs/2026-09-20-three-stage-ontology-generate-design.md``),
+    there is no one-shot Generate path anymore — this route always returns
+    ``410 Gone`` and never runs generation. Use the staged workflow instead:
+
+    * ``POST /ontology/wizard/generate/detect`` — Stage 1 (detect candidates)
+    * ``GET /ontology/wizard/generate/draft`` — Stage 2 (read the draft)
+    * ``POST /ontology/wizard/generate/draft/update`` — Stage 2 (edit/include/exclude)
+    * ``POST /ontology/wizard/generate/draft/discard`` — Stage 2 (discard)
+    * ``POST /ontology/wizard/generate/complete`` — Stage 3 (complete + merge)
+    """
+    raise GoneError(
+        "This one-shot Generate route has been removed. Use the staged "
+        "workflow: POST /ontology/wizard/generate/detect, "
+        "GET/POST /ontology/wizard/generate/draft(/update|/discard), "
+        "POST /ontology/wizard/generate/complete."
+    )
+
+
+# ===========================================
+# Wizard — staged Generate (three-stage workflow: detect -> review -> complete)
+# ===========================================
+
+
+# Pause between publishing each detected label on the running task so the
+# Generate overlay can render entities one by one before the task completes
+# (unit tests set this to 0).
+_DETECT_ENTITY_REVEAL_PAUSE_S = 0.3
+
+
+@router.post("/wizard/generate/detect")
+async def start_generate_detection(
+    request: Request,
+    session_mgr: SessionManager = Depends(get_session_manager),
+    settings: Settings = Depends(get_settings),
+):
+    """Stage 1: detect candidate entities (background task).
+
+    Discards any prior Generate draft and persists a fresh one, paused for
+    review — ``included=true`` by default for every new candidate, existing
+    ontology entities carried over as locked anchors. Poll
+    ``GET /tasks/{task_id}`` for the ``draft`` result, or read it directly via
+    ``GET /wizard/generate/draft`` once the task completes.
+    """
+    import threading
+
+    data = await request.json()
+    metadata = data.get("metadata", {})
+    guidelines = data.get("guidelines", "")
+    options = data.get("options", {})
+    documents = data.get("documents", [])
+    tables = data.get("tables", [])
+
+    tables_count = len(metadata.get("tables", []))
+
+    domain = get_domain(session_mgr)
+    host, token, llm_endpoint, _llm_endpoint_kind = require_domain_llm(
+        domain, settings
+    )
+    warehouse_id = resolve_warehouse_id(domain, settings)
+
+    tm = get_task_manager()
+    task = tm.create_task(
+        name=(
+            f"Detect Ontology Entities ({tables_count} tables)"
+            if tables_count
+            else "Detect Ontology Entities (guidelines only)"
+        ),
+        task_type="ontology_generate_detect",
+        steps=[
+            {"name": "init", "description": "Initializing agent"},
+            {"name": "detect", "description": "Detecting candidate entities"},
+        ],
+    )
+
+    def run_detection_task():
+        try:
+            tm.start_task(task.id, "Detecting candidate entities…")
+
+            def on_step(msg: str):
+                tm.update_progress(task.id, task.progress, msg)
+
+            draft = GenerateWorkflow.run_detection(
+                domain,
+                settings,
+                host=host,
+                token=token,
+                endpoint_name=llm_endpoint,
+                metadata=metadata,
+                guidelines=guidelines,
+                options=options,
+                selected_tables=tables,
+                selected_docs=documents,
+                warehouse_id=warehouse_id,
+                on_step=on_step,
+            )
+            found: list[str] = []
+            candidates = draft.candidate_entities or []
+            total = len(candidates)
+            for index, entity in enumerate(candidates):
+                label = entity.canonical_label
+                found.append(label)
+                tm.merge_result(task.id, {"detected_entities": list(found)})
+                progress = 40 + int(50 * ((index + 1) / total)) if total else 90
+                tm.update_progress(task.id, progress, f"Found {label}")
+                if _DETECT_ENTITY_REVEAL_PAUSE_S:
+                    time.sleep(_DETECT_ENTITY_REVEAL_PAUSE_S)
+            tm.complete_task(
+                task.id,
+                result={
+                    "draft": draft.to_dict(),
+                    "detected_entities": found,
+                },
+                message=f"Detected {len(draft.candidate_entities)} candidate entity(ies)",
+            )
+        except OntoBricksError as exc:
+            tm.fail_task(task.id, exc.message)
+        except Exception as e:
+            logger.exception("Generate detect task failed: %s", e)
+            tm.fail_task(task.id, "Entity detection failed unexpectedly")
+
+    thread = threading.Thread(target=run_detection_task, daemon=True)
+    thread.start()
+
+    return {"success": True, "task_id": task.id, "message": "Detection task started"}
+
+
+@router.get("/wizard/generate/draft")
+async def get_generate_draft(
+    session_mgr: SessionManager = Depends(get_session_manager),
+    settings: Settings = Depends(get_settings),
+):
+    """Stage 2: read the persisted Generate draft (synchronous, no LLM call).
+
+    Returns ``{"success": True, "draft": None}`` when no draft is persisted.
+    The draft payload includes a ``stale`` flag (recomputed source
+    fingerprint vs. the one captured at detection time).
+    """
+    domain = get_domain(session_mgr)
+    with map_route_errors("Loading Generate draft failed", logger):
+        view = GenerateWorkflow.get_draft_view(domain, settings)
+    return {"success": True, "draft": view}
+
+
+@router.post("/wizard/generate/draft/update")
+async def update_generate_draft(
+    request: Request,
+    session_mgr: SessionManager = Depends(get_session_manager),
+):
+    """Stage 2: apply one review mutation (synchronous, no LLM call).
+
+    Body: ``{"revision": int, "op": "add"|"remove"|"update"|"include"|"exclude",
+    "entity_id"?: str, "entity"?: dict, "updates"?: dict}``. ``revision`` must
+    match the currently-persisted draft revision (optimistic concurrency) —
+    a stale revision raises a 409 conflict. Existing (locked) anchors are
+    never editable through this route.
+    """
+    data = await request.json()
+    revision = data.get("revision")
+    op = data.get("op")
+    if revision is None or not op:
+        raise ValidationError("Both 'revision' and 'op' are required")
+
+    # Validate payload *shapes* at the route boundary — a malformed
+    # revision/entity/updates/entity_id must surface as a user-facing 400,
+    # never a raw TypeError/ValueError leaking through as a 500 (task 4
+    # review finding #7). Unknown *fields* inside an otherwise well-shaped
+    # ``updates``/``entity`` object are a separate concern already handled
+    # by ``GenerateWorkflow.update_draft`` (filtered, not rejected).
+    try:
+        revision = int(revision)
+    except (TypeError, ValueError):
+        raise ValidationError(f"'revision' must be an integer, got {revision!r}")
+
+    entity = data.get("entity")
+    if entity is not None and not isinstance(entity, dict):
+        raise ValidationError("'entity' must be a JSON object")
+    updates = data.get("updates")
+    if updates is not None and not isinstance(updates, dict):
+        raise ValidationError("'updates' must be a JSON object")
+    entity_id = data.get("entity_id")
+    if entity_id is not None and not isinstance(entity_id, str):
+        raise ValidationError("'entity_id' must be a string")
+
+    domain = get_domain(session_mgr)
+    with map_route_errors("Updating Generate draft failed", logger):
+        draft = GenerateWorkflow.update_draft(
+            domain,
+            revision=revision,
+            op=op,
+            entity=entity,
+            entity_id=entity_id,
+            updates=updates,
+        )
+    return {"success": True, "draft": draft.to_dict()}
+
+
+@router.post("/wizard/generate/draft/discard")
+async def discard_generate_draft(
+    session_mgr: SessionManager = Depends(get_session_manager),
+):
+    """Stage 2: discard the persisted Generate draft entirely."""
+    domain = get_domain(session_mgr)
+    with map_route_errors("Discarding Generate draft failed", logger):
+        GenerateWorkflow.discard_draft(domain)
+    return {"success": True, "message": "Draft discarded"}
+
+
+@router.post("/wizard/generate/complete")
+async def start_generate_completion(
+    request: Request,
+    session_mgr: SessionManager = Depends(get_session_manager),
+    settings: Settings = Depends(get_settings),
+):
+    """Stage 3: complete (relations -> attributes -> axioms) and merge (background task).
+
+    Re-validates the draft's source fingerprint and rejects a stale draft.
+    Runs the three completion substages in strict order, persisting a
+    running/done/failed checkpoint around each; a retry after a partial
+    failure resumes at the first incomplete substage rather than re-running
+    already-``done`` ones. On success, appends the validated new entities to
+    the live ontology (append-only — existing entities/content are never
+    deleted or renamed). Poll ``GET /tasks/{task_id}`` for the final
+    ``draft`` + ``merge`` stats result.
+    """
+    import threading
+
+    data = await request.json()
+    options = data.get("options", {})
+
+    domain = get_domain(session_mgr)
+    host, token, llm_endpoint, _llm_endpoint_kind = require_domain_llm(
+        domain, settings
+    )
+
+    tm = get_task_manager()
+    task = tm.create_task(
+        name="Complete Ontology Generate",
+        task_type="ontology_generate_complete",
+        steps=[
+            {"name": "relations", "description": "Inferring relations"},
+            {"name": "attributes", "description": "Inferring attributes"},
+            {"name": "axioms", "description": "Inferring axioms"},
+            {"name": "merge", "description": "Merging into ontology"},
+        ],
+    )
+
+    def run_completion_task():
+        try:
+            tm.start_task(task.id, "Completing ontology Generate…")
+
+            def on_step(msg: str):
+                tm.update_progress(task.id, task.progress, msg)
+
+            outcome = GenerateWorkflow.run_completion(
+                domain,
+                settings,
+                host=host,
+                token=token,
+                endpoint_name=llm_endpoint,
+                options=options,
+                on_step=on_step,
+            )
+            merge_stats = outcome["merge"]
+            tm.complete_task(
+                task.id,
+                result=outcome,
+                message=(
+                    f"Merged {merge_stats['classes_added']} classes, "
+                    f"{merge_stats['relations_added']} relations, "
+                    f"{merge_stats['attributes_added']} attributes, "
+                    f"{merge_stats['axioms_added']} axioms"
+                ),
+            )
+        except OntoBricksError as exc:
+            tm.fail_task(task.id, exc.message)
+        except Exception as e:
+            logger.exception("Generate completion task failed: %s", e)
+            tm.fail_task(task.id, "Ontology completion failed unexpectedly")
+
+    thread = threading.Thread(target=run_completion_task, daemon=True)
+    thread.start()
+
+    return {"success": True, "task_id": task.id, "message": "Completion task started"}
+
+
+# ===========================================
+# Auto-map Icons via Agent
+# ===========================================
+
+
+@router.post("/auto-assign-icons")
+async def auto_assign_icons(
+    request: Request,
+    session_mgr: SessionManager = Depends(get_session_manager),
+    settings: Settings = Depends(get_settings),
+):
+    """Start the auto-icon-assign agent as a background task.
+
+    Returns a ``task_id`` immediately; poll ``GET /tasks/{task_id}`` for
+    ``result.icons`` once ``status == "completed"``. Mirrors the wizard
+    ontology generator pattern (``/wizard/generate-async``) so the icon
+    agent is visible in the global task tracker and survives page
+    navigation.
+    """
+    import threading
+
+    data = await request.json()
+    entity_names = data.get("entity_names", [])
+    if not entity_names:
+        raise ValidationError("No entity names provided")
+
+    domain = get_domain(session_mgr)
+    host, token, llm_endpoint, _llm_endpoint_kind = require_domain_llm(
+        domain, settings
+    )
+
+    tm = get_task_manager()
+    task = tm.create_task(
+        name=f"Assign Icons ({len(entity_names)} entities)",
+        task_type="auto_assign_icons",
+        steps=[
+            {"name": "init", "description": "Preparing agent"},
+            {"name": "agent", "description": "Asking the LLM"},
+            {"name": "apply", "description": "Merging icons"},
+        ],
+    )
+    logger.info(
+        "AutoIcons: task %s created for %d entities",
+        task.id,
+        len(entity_names),
+    )
+
+    def run_icons():
+        try:
+            tm.start_task(task.id, "Starting icon agent…")
+
+            def on_step(msg: str):
+                tm.update_progress(task.id, task.progress, msg)
+
+            tm.advance_step(task.id, "Asking the LLM…")
+            agent_result = Ontology(domain).assign_icons_with_agent(
+                host=host,
+                token=token,
+                endpoint_name=llm_endpoint,
+                entity_names=entity_names,
+                on_step=on_step,
+            )
+
+            if not agent_result.success:
+                logger.warning(
+                    "AutoIcons[%s]: agent failed — %s",
+                    task.id,
+                    agent_result.error,
+                )
+                tm.fail_task(
+                    task.id,
+                    agent_result.error or "Agent did not produce icons",
+                )
+                return
+
+            tm.advance_step(task.id, "Merging icons…")
+            final_map = Ontology.merge_icon_suggestions(
+                entity_names, agent_result.icons
+            )
+            missing = [n for n in entity_names if n not in final_map]
+            if missing:
+                logger.warning(
+                    "AutoIcons[%s]: no icon for %d entity(ies): %s",
+                    task.id,
+                    len(missing),
+                    missing,
+                )
+
+            logger.info(
+                "AutoIcons[%s]: completed — %d/%d icons in %d iterations",
+                task.id,
+                len(final_map),
+                len(entity_names),
+                agent_result.iterations,
+            )
+            tm.complete_task(
+                task.id,
+                result={
+                    "icons": final_map,
+                    "missing": missing,
+                    "agent_iterations": agent_result.iterations,
+                    "agent_usage": agent_result.usage,
+                    "agent_steps": serialize_agent_steps(agent_result.steps),
+                },
+                message=(
+                    f"{len(final_map)}/{len(entity_names)} icons assigned "
+                    f"({agent_result.iterations} agent iterations)"
+                ),
+            )
+        except Exception as exc:
+            logger.exception("AutoIcons[%s]: unexpected failure: %s", task.id, exc)
+            tm.fail_task(task.id, "Icon assignment failed unexpectedly")
+
+    threading.Thread(target=run_icons, daemon=True).start()
+    return {"success": True, "task_id": task.id, "message": "Agent task started"}
+
+
+# ===========================================
+# Ontology Assistant (AI Chat)
+# ===========================================
+
+
+@router.post("/assistant/chat")
+async def ontology_assistant_chat(
+    request: Request,
+    session_mgr: SessionManager = Depends(get_session_manager),
+    settings: Settings = Depends(get_settings),
+):
+    """Process a single chat turn with the ontology assistant agent.
+
+    Expects a JSON body::
+
+        {
+            "message": "Remove the entity Customer",
+            "history": [...]   // optional prior conversation messages
+        }
+
+    and responds with::
+
+        {
+            "success": true/false,
+            "reply": "...",
+            "ontology_changed": true/false,
+            "config": { classes, properties, ... }   // returned when ontology was modified
+        }
+    """
+    from agents.agent_ontology_assistant import run_agent as run_assistant
+
+    data = await request.json()
+    user_message = data.get("message", "").strip()
+    history = data.get("history", [])
+
+    if not user_message:
+        raise ValidationError("No message provided")
+
+    domain = get_domain(session_mgr)
+    host, token, llm_endpoint, llm_endpoint_kind = require_domain_llm(
+        domain, settings
+    )
+
+    classes = list(domain.get_classes())
+    properties = list(domain.get_properties())
+    base_uri = domain.ontology.get("base_uri") or DEFAULT_BASE_URI
+
+    logger.info(
+        "OntologyAssistant: user_message=%s, classes=%d, properties=%d",
+        user_message[:80],
+        len(classes),
+        len(properties),
+    )
+
+    with map_route_errors("Ontology assistant request failed", logger):
+        agent_result = await asyncio.to_thread(
+            run_assistant,
+            host=host,
+            token=token,
+            endpoint_name=llm_endpoint,
+            endpoint_kind=llm_endpoint_kind,
+            classes=classes,
+            properties=properties,
+            base_uri=base_uri,
+            user_message=user_message,
+            conversation_history=history,
+        )
+
+    if not agent_result.success:
+        raise InfrastructureError(
+            "Ontology assistant failed",
+            detail=agent_result.error or None,
+        )
+
+    response = {
+        "success": True,
+        "reply": agent_result.reply,
+        "ontology_changed": agent_result.ontology_changed,
+    }
+
+    if agent_result.ontology_changed:
+        config = Ontology(domain).apply_agent_ontology_changes(
+            agent_result.classes,
+            agent_result.properties,
+            prune_orphan_mappings=True,
+        )
+        response["config"] = config
+        logger.info(
+            "OntologyAssistant: ontology saved — classes=%d, properties=%d",
+            len(config["classes"]),
+            len(config["properties"]),
+        )
+
+    return response
+
+
+# ===========================================
+# Ontology Assistant — ResponsesAgent API
+# ===========================================
+
+
+@router.post("/assistant/invoke")
+async def ontology_assistant_invoke(
+    request: Request,
+    session_mgr: SessionManager = Depends(get_session_manager),
+    settings: Settings = Depends(get_settings),
+):
+    """Invoke the Ontology Assistant via the MLflow ResponsesAgent interface.
+
+    Accepts the OpenAI Responses-compatible schema used by the Databricks
+    Agent Framework. The route injects the saved domain LLM target and fills
+    authoritative Databricks credentials from the active session.
+
+    Expects JSON body (ResponsesAgentRequest)::
+
+        {
+            "input": [
+                {"role": "user", "content": "Add an entity called Vehicle"}
+            ],
+            "custom_inputs": {}         // optional non-credential context
+        }
+
+    Returns a ``ResponsesAgentResponse`` with ``custom_outputs`` containing
+    the mutated ontology when changes were made.
+    """
+    from agents.agent_ontology_assistant import OntologyAssistantResponsesAgent
+    from mlflow.types.responses import ResponsesAgentRequest as RAReq
+
+    data = await request.json()
+
+    domain = get_domain(session_mgr)
+    host, token, llm_endpoint, llm_endpoint_kind = require_domain_llm(
+        domain, settings
+    )
+    base_uri = domain.ontology.get("base_uri") or DEFAULT_BASE_URI
+
+    custom_inputs = data.get("custom_inputs", {})
+    custom_inputs["host"] = host
+    custom_inputs["token"] = token
+    custom_inputs["endpoint_name"] = llm_endpoint
+    custom_inputs["endpoint_kind"] = llm_endpoint_kind
+    custom_inputs.setdefault("base_uri", base_uri)
+    custom_inputs.setdefault("classes", list(domain.get_classes()))
+    custom_inputs.setdefault("properties", list(domain.get_properties()))
+    data["custom_inputs"] = custom_inputs
+
+    with map_route_errors("Ontology assistant invoke failed", logger):
+        agent = OntologyAssistantResponsesAgent()
+        ra_request = RAReq(**data)
+        response = agent.predict(ra_request)
+
+        co = response.custom_outputs or {}
+        if co.get("ontology_changed"):
+            Ontology(domain).apply_agent_ontology_changes(
+                co.get("classes", []),
+                co.get("properties", []),
+                prune_orphan_mappings=False,
+            )
+
+        return response.model_dump()
+
+
+# ===========================================
+# Ontology Pitfalls Analysis (D2KLab)
+# ===========================================
+
+
+@router.get("/pitfalls/taxonomy")
+async def get_pitfalls_taxonomy():
+    """Return the 19-pitfall taxonomy (P1.1–P4.7). No session required."""
+    from back.core.external.pitfalls import PitfallsService
+
+    svc = PitfallsService()
+    taxonomy = svc.get_taxonomy()
+    if not taxonomy:
+        raise InfrastructureError(
+            "Pitfall detection unavailable",
+            detail="Pitfall detection dependencies not installed. Run: pip install .[pitfalls]",
+        )
+    return {
+        "success": True,
+        "taxonomy": taxonomy,
+        "available_patterns": svc.get_available_patterns(),
+    }
+
+
+@router.post("/pitfalls/analyze")
+async def analyze_pitfalls(
+    request: Request,
+    session_mgr: SessionManager = Depends(get_session_manager),
+):
+    """Start async pitfall analysis against the current ontology.
+
+    Accepts ``{patterns: ["P1.1", "P2.3"]}`` or ``{patterns: ["all"]}``.
+    Returns ``{task_id}`` immediately; poll ``GET /tasks/{task_id}`` for progress
+    and ``GET /ontology/pitfalls/results/{task_id}`` for the full results.
+    """
+    import threading
+
+    from back.core.external.pitfalls import PitfallsService
+    from back.core.w3c.owl import OntologyGenerator
+
+    data = await request.json()
+    patterns = data.get("patterns", ["all"])
+    model_name = data.get("model_name", "all-MiniLM-L6-v2")
+
+    domain = get_domain(session_mgr)
+
+    pattern_label = ", ".join(patterns) if len(patterns) <= 5 else f"{len(patterns)} patterns"
+    tm = get_task_manager()
+    task = tm.create_task(
+        name=f"Pitfalls Analysis ({pattern_label})",
+        task_type="pitfalls_analysis",
+        steps=[
+            {"name": "export", "description": "Exporting ontology to OWL/TTL"},
+            {"name": "analyze", "description": "Running pitfall checks"},
+            {"name": "finalize", "description": "Finalizing results"},
+        ],
+    )
+
+    def run_analysis():
+        try:
+            tm.start_task(task.id, "Exporting ontology…")
+
+            gen = OntologyGenerator(
+                base_uri=domain.ontology.get("base_uri", "http://ontobricks.io/"),
+                ontology_name=domain.ontology.get("name", "Ontology"),
+                classes=domain.get_classes(),
+                properties=domain.get_properties(),
+            )
+            gen.generate()
+            graph = gen.graph
+
+            tm.advance_step(task.id, "Running pitfall checks…")
+
+            svc = PitfallsService()
+            result = svc.run_analysis(graph, patterns=patterns, model_name=model_name)
+
+            tm.advance_step(task.id, "Finalizing…")
+
+            total_issues = sum(
+                r.get("count", 0)
+                for r in result["results"].values()
+                if isinstance(r.get("count"), int)
+            )
+
+            # Persist precision score to session so the domain home panel can display it.
+            precision_score = result.get("precision_score")
+            if precision_score is not None:
+                domain.precision_score = precision_score
+                domain.save()
+
+            tm.complete_task(
+                task.id,
+                result=result,
+                message=f"Analysis complete — {total_issues} warning{'' if total_issues == 1 else 's'} found across {len(result['selected_pitfalls'])} pitfalls",
+            )
+
+        except ImportError as exc:
+            logger.error("Pitfalls: optional deps missing: %s", exc)
+            tm.fail_task(task.id, f"Optional dependencies not installed: {exc}")
+        except Exception as exc:
+            logger.exception("Pitfalls analysis failed: %s", exc)
+            tm.fail_task(task.id, f"Analysis failed: {exc}")
+
+    thread = threading.Thread(target=run_analysis, daemon=True)
+    thread.start()
+
+    return {"success": True, "task_id": task.id, "message": "Pitfalls analysis started"}
+
+
+@router.get("/pitfalls/results/{task_id}")
+async def get_pitfalls_results(task_id: str):
+    """Return status and results for a pitfalls analysis task.
+
+    While running: ``{status: "running", progress: N}``.
+    When done: ``{status: "completed", result: {...}}``.
+    On failure: ``{status: "failed", error: "..."}``.
+    """
+    tm = get_task_manager()
+    task = tm.get_task(task_id)
+    if not task:
+        raise NotFoundError(f"Task {task_id!r} not found")
+
+    return {
+        "task_id": task_id,
+        "status": task.status.value,
+        "progress": task.progress,
+        "message": task.message,
+        "error": task.error,
+        "result": task.result,
+    }

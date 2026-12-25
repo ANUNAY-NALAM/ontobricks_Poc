@@ -1,0 +1,338 @@
+/* Registry page styles */
+
+.registry-domain-table-wrapper {
+    overflow-y: auto;
+    width: 100%;
+}
+
+.registry-domain-table thead th {
+    position: sticky;
+    top: 0;
+    background: var(--bs-body-bg, #fff);
+    z-index: 1;
+    border-bottom: 2px solid var(--bs-border-color);
+}
+
+.registry-version-badge {
+    font-size: 0.78rem;
+    padding: 0.3em 0.55em;
+}
+
+.registry-version-list {
+    border-top: 1px solid var(--bs-border-color);
+    background: #ffffff;
+}
+
+.registry-version-row {
+    border-bottom: 1px solid var(--bs-border-color-translucent, rgba(0,0,0,.07));
+    min-height: 2.2rem;
+    transition: background .12s;
+}
+
+.registry-version-row:last-child {
+    border-bottom: none;
+}
+
+.registry-version-row:hover {
+    background: rgba(var(--bs-primary-rgb), .04);
+}
+
+.registry-version-loaded {
+    background: rgba(var(--bs-primary-rgb), .06);
+}
+
+.registry-version-num {
+    min-width: 2.8rem;
+    text-align: center;
+    font-size: 0.78rem;
+}
+
+.registry-version-dates {
+    font-size: 0.72rem;
+    white-space: nowrap;
+    line-height: 1.5;
+}
+
+.registry-date-label {
+    font-weight: 600;
+    opacity: 0.7;
+}
+
+/* --- Bridges section --- */
+
+.bridges-domain-card {
+    border: 1px solid var(--bs-border-color);
+    border-radius: 0.5rem;
+    margin-bottom: 1rem;
+    overflow: hidden;
+}
+
+.bridges-domain-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0.6rem 1rem;
+    background: #ffffff;
+    cursor: pointer;
+    user-select: none;
+}
+
+.bridges-domain-header:hover {
+    background: var(--bs-secondary-bg, #eee);
+}
+
+.bridges-domain-header .domain-name {
+    font-weight: 600;
+    font-size: 0.95rem;
+}
+
+.bridges-domain-header .bridge-count {
+    font-size: 0.75rem;
+}
+
+.bridges-domain-body {
+    padding: 0;
+}
+
+.bridges-table {
+    margin-bottom: 0;
+    font-size: 0.85rem;
+}
+
+.bridges-table thead th {
+    background: var(--bs-body-bg, #fff);
+    border-bottom: 1px solid var(--bs-border-color);
+    font-weight: 600;
+    font-size: 0.78rem;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--bs-secondary-color, #6c757d);
+    padding: 0.5rem 0.75rem;
+}
+
+.bridges-table td {
+    padding: 0.45rem 0.75rem;
+    vertical-align: middle;
+}
+
+.bridge-arrow {
+    color: var(--bs-primary, #0d6efd);
+    font-size: 1rem;
+}
+
+.bridge-no-bridges {
+    color: var(--bs-secondary-color, #6c757d);
+    font-style: italic;
+    font-size: 0.85rem;
+    padding: 0.5rem 1rem;
+}
+
+.bridges-summary-bar {
+    display: flex;
+    gap: 1.5rem;
+    margin-bottom: 1rem;
+    padding: 0.6rem 1rem;
+    background: #ffffff;
+    border-radius: 0.5rem;
+    font-size: 0.85rem;
+}
+
+.bridges-summary-bar .summary-item {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+}
+
+.bridges-summary-bar .summary-value {
+    font-weight: 600;
+}
+
+/* --- Bridges graph --- */
+
+.sidebar-content:has(#bridges-section.active) {
+    overflow: hidden;
+    padding: 0 0.5rem;
+}
+
+#bridges-section.active {
+    height: 100%;
+    max-height: 100%;
+    overflow: hidden;
+}
+
+#bridges-section > .content-section {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-height: 0;
+    overflow: hidden;
+}
+
+#bridges-section .section-header,
+#bridgesSummary {
+    flex-shrink: 0;
+}
+
+#bridgesGraphContainer {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+}
+
+#bridgesContent {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+}
+
+#bridgesGraph {
+    width: 100%;
+    flex: 1;
+    min-height: 0;
+    border: 1px solid var(--bs-border-color);
+    border-radius: 0.75rem;
+    overflow: hidden;
+    background:
+        #ffffff;
+}
+
+#bridgesGraph svg {
+    width: 100%;
+    height: 100%;
+    display: block;
+}
+
+/* Domain group bubbles */
+
+.bridges-domain-group circle {
+    pointer-events: none;
+}
+
+.bridges-domain-label {
+    font-size: 13px;
+    font-weight: 700;
+    text-anchor: middle;
+    fill: var(--bs-body-color, #212529);
+    pointer-events: none;
+    letter-spacing: 0.02em;
+}
+
+.bridges-domain-badge {
+    font-size: 9.5px;
+    font-weight: 500;
+    text-anchor: middle;
+    fill: var(--bs-secondary-color, #6c757d);
+    pointer-events: none;
+}
+
+/* Entity nodes inside domain bubbles */
+
+.bridges-entity-node {
+    cursor: pointer;
+}
+
+.bridges-entity-node circle {
+    filter: drop-shadow(0 1px 3px rgba(0,0,0,0.08));
+    transition: filter 0.15s, stroke-width 0.15s;
+}
+
+.bridges-entity-node:hover circle {
+    filter: drop-shadow(0 2px 8px rgba(0,0,0,0.18));
+    stroke-width: 3.5;
+}
+
+.bridges-entity-node.dimmed {
+    opacity: 0.2;
+}
+
+.bridges-entity-emoji {
+    font-size: 14px;
+    text-anchor: middle;
+    pointer-events: none;
+}
+
+.bridges-entity-label {
+    font-size: 10px;
+    font-weight: 600;
+    text-anchor: middle;
+    fill: var(--bs-body-color, #212529);
+    pointer-events: none;
+}
+
+/* Edges between entities */
+
+.bridges-graph-edge {
+    fill: none;
+    stroke: var(--bs-primary, #0d6efd);
+    stroke-opacity: 0.35;
+    transition: stroke-opacity 0.15s, stroke-width 0.15s;
+}
+
+.bridges-graph-edge:hover,
+.bridges-graph-edge.highlighted {
+    stroke-opacity: 0.85;
+    stroke-width: 3 !important;
+}
+
+/* Edge labels */
+
+.bridges-edge-label {
+    font-size: 9px;
+    font-weight: 600;
+    text-anchor: middle;
+    fill: var(--bs-primary, #0d6efd);
+    pointer-events: none;
+}
+
+.bridges-edge-label-bg {
+    fill: var(--bs-body-bg, #fff);
+    fill-opacity: 0.85;
+    pointer-events: none;
+}
+
+.registry-config-hint {
+    font-size: 0.78rem;
+}
+
+.registry-th-import-obx-name {
+    min-width: 14rem;
+}
+
+.registry-th-import-obx-check {
+    width: 2.5rem;
+}
+
+.registry-th-import-obx-versions {
+    width: 8rem;
+}
+
+.registry-th-import-obx-status {
+    width: 9rem;
+}
+
+.registry-th-import-obx-action {
+    width: 12rem;
+}
+
+.registry-th-export-check {
+    width: 2.5rem;
+}
+
+.registry-th-export-versions {
+    width: 5rem;
+}
+
+.registry-th-export-mode {
+    width: 14rem;
+}
+
+.registry-teams-filter-group {
+    max-width: 320px;
+}
+
+.registry-schedule-interval-select {
+    max-width: 110px;
+}
+

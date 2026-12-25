@@ -1,0 +1,301 @@
+/**
+ * OntoBricks - domain-validation.css
+ * Styles for the Project Validation dashboard
+ */
+
+/* ── Section wrapper & loading overlay ────────── */
+.validation-section-wrapper {
+    position: relative;
+}
+.validation-loading-overlay {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    background: rgba(255, 255, 255, 0.95);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    z-index: 10;
+}
+
+/* ── Health banner ───────────────────────────── */
+.validation-health-banner {
+    border-radius: 0.5rem;
+    padding: 1rem 1.25rem;
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    font-size: 0.925rem;
+}
+.validation-health-banner .health-icon {
+    font-size: 1.5rem;
+    flex-shrink: 0;
+}
+.validation-health-banner.health-ready {
+    background: rgba(25, 135, 84, 0.08);
+    border: 1px solid rgba(25, 135, 84, 0.25);
+    color: #0f5132;
+}
+.validation-health-banner.health-warning {
+    background: rgba(255, 193, 7, 0.08);
+    border: 1px solid rgba(255, 193, 7, 0.3);
+    color: #664d03;
+}
+.validation-health-banner.health-error {
+    background: rgba(220, 53, 69, 0.08);
+    border: 1px solid rgba(220, 53, 69, 0.25);
+    color: #842029;
+}
+
+/* ── Status tiles ────────────────────────────── */
+.validation-tile {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    padding: 0.875rem 1rem;
+    border-radius: 0.5rem;
+    border: 1px solid #dee2e6;
+    background: #fff;
+    transition: border-color 0.2s, box-shadow 0.2s;
+    height: 100%;
+}
+.validation-tile-icon {
+    width: 2.5rem;
+    height: 2.5rem;
+    border-radius: 0.5rem;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 1.1rem;
+    flex-shrink: 0;
+    background: #ffffff;
+    color: #6c757d;
+    transition: background 0.2s, color 0.2s;
+}
+.validation-tile-body {
+    min-width: 0;
+}
+.validation-tile-label {
+    font-size: 0.75rem;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: #6c757d;
+    line-height: 1.2;
+    white-space: nowrap;
+}
+.validation-tile-status {
+    font-size: 0.85rem;
+    font-weight: 600;
+    line-height: 1.3;
+}
+
+/* Tile state variants */
+.validation-tile.tile-success {
+    border-color: rgba(25, 135, 84, 0.35);
+}
+.validation-tile.tile-success .validation-tile-icon {
+    background: rgba(25, 135, 84, 0.1);
+    color: #198754;
+}
+.validation-tile.tile-success .validation-tile-status {
+    color: #198754;
+}
+
+.validation-tile.tile-danger {
+    border-color: rgba(220, 53, 69, 0.35);
+}
+.validation-tile.tile-danger .validation-tile-icon {
+    background: rgba(220, 53, 69, 0.1);
+    color: #dc3545;
+}
+.validation-tile.tile-danger .validation-tile-status {
+    color: #dc3545;
+}
+
+.validation-tile.tile-warning {
+    border-color: rgba(255, 193, 7, 0.4);
+}
+.validation-tile.tile-warning .validation-tile-icon {
+    background: rgba(255, 193, 7, 0.12);
+    color: #997404;
+}
+.validation-tile.tile-warning .validation-tile-status {
+    color: #997404;
+}
+
+.validation-tile.tile-muted {
+    border-color: #dee2e6;
+}
+.validation-tile.tile-muted .validation-tile-icon {
+    background: #ffffff;
+    color: #6c757d;
+}
+.validation-tile.tile-muted .validation-tile-status {
+    color: #6c757d;
+}
+
+/* ── Cockpit ontology counters ──────────────── */
+.cockpit-ontology-value {
+    font-size: 2.2rem;
+    font-weight: 700;
+    line-height: 1.1;
+    color: #212529;
+}
+
+/* ── Cockpit gauges ─────────────────────────── */
+.validation-detail-card canvas {
+    display: block;
+    margin: 0 auto;
+}
+
+/* ── Detail cards ────────────────────────────── */
+.validation-detail-card {
+    border-radius: 0.5rem;
+    border: 1px solid #dee2e6;
+    transition: border-color 0.2s;
+}
+.validation-detail-card .card-header {
+    background: transparent;
+    border-bottom: 1px solid #eee;
+    font-weight: 600;
+    font-size: 0.9rem;
+    padding: 0.65rem 1rem;
+}
+.validation-detail-card .card-body {
+    padding: 1rem;
+}
+
+.validation-detail-card.validation-card-valid {
+    border-color: rgba(25, 135, 84, 0.35);
+}
+.validation-detail-card.validation-card-invalid {
+    border-color: rgba(220, 53, 69, 0.35);
+}
+.validation-detail-card.validation-card-warning {
+    border-color: rgba(255, 193, 7, 0.4);
+}
+
+/* ── Metric blocks inside cards ──────────────── */
+.validation-metric {
+    padding: 0.5rem 0.25rem;
+}
+.validation-metric.compact {
+    padding: 0.25rem 0.15rem;
+}
+.validation-metric-value {
+    font-size: 1.5rem;
+    font-weight: 700;
+    line-height: 1.2;
+    color: #212529;
+}
+.compact .validation-metric-value {
+    font-size: 1.2rem;
+}
+.validation-metric-total {
+    font-size: 1rem;
+    font-weight: 400;
+    color: #6c757d;
+}
+.compact .validation-metric-total {
+    font-size: 0.85rem;
+}
+.validation-metric-label {
+    font-size: 0.72rem;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+    color: #6c757d;
+    margin-top: 0.15rem;
+}
+
+/* ── Status icon helper ──────────────────────── */
+.validation-status-icon {
+    transition: all 0.3s ease;
+}
+
+/* ── Knowledge Graph architecture diagram ────────── */
+.dt-arch-diagram {
+    display: flex;
+    align-items: stretch;
+    gap: 0;
+    flex-wrap: wrap;
+}
+.dt-arch-node {
+    flex: 1;
+    border: 1px solid #dee2e6;
+    border-radius: 0.375rem;
+    padding: 0.75rem;
+    min-width: 160px;
+    background: #fff;
+    transition: border-color 0.2s;
+    display: flex;
+    flex-direction: column;
+}
+.dt-arch-node.border-success { border-color: rgba(25, 135, 84, 0.5); }
+.dt-arch-node.border-danger  { border-color: rgba(220, 53, 69, 0.5); }
+.dt-arch-node .dt-arch-header {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    min-height: 2.4rem;
+    margin-bottom: 0.5rem;
+}
+.dt-arch-node .dt-arch-header .dt-arch-title {
+    flex: 1;
+    min-width: 0;
+    font-weight: 600;
+    font-size: 0.82rem;
+    line-height: 1.3;
+}
+.dt-arch-node .dt-arch-header .dt-arch-badge {
+    flex-shrink: 0;
+}
+.dt-arch-connector {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0 0.5rem;
+    color: #adb5bd;
+    font-size: 1.1rem;
+    flex-shrink: 0;
+}
+.dt-arch-name {
+    font-size: 0.72rem;
+    word-break: break-all;
+    display: block;
+    margin-top: 0.1rem;
+}
+.dt-arch-sub-item {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    margin-top: 0.5rem;
+    padding-top: 0.5rem;
+    border-top: 1px solid #f0f0f0;
+    font-size: 0.78rem;
+}
+.dt-arch-sub-item .dt-arch-name { margin-top: 0; }
+.dt-arch-triple-count { font-size: 0.78rem; margin-bottom: 0.25rem; }
+.dt-arch-reason { font-size: 0.72rem; margin-top: 0.25rem; }
+/* lakebase-section: becomes flex when d-none is removed */
+.dt-arch-lakebase-section:not(.d-none) {
+    display: flex !important;
+    align-items: stretch;
+    flex: 2;
+    gap: 0;
+}
+.dt-arch-icon-triplestore   { color: #FF3621; }
+.dt-arch-icon-lakebase-img  { width: 1.5rem; height: 1.5rem; flex-shrink: 0; }
+.dt-arch-icon-table         { color: #0dcaf0; font-size: 0.9rem; }
+.dt-arch-icon-sync          { color: #6366F1; font-size: 0.9rem; }
+.dt-arch-icon-sync-lg       { color: #6366F1; }
+
+.validation-dtwin-link {
+    font-size: 0.78rem;
+}
+
+.ob-badge-ignored-tight {
+    font-size: 0.7rem;
+}

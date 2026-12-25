@@ -1,0 +1,53 @@
+/* Data Quality (SHACL) — Ontology module styles */
+
+#dataquality-section .card-body {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    overflow: hidden;
+}
+
+#dqTabContent {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+}
+
+.dq-shapes-list {
+    min-height: 60px;
+    max-height: none;
+    overflow-y: visible;
+    overflow-x: hidden;
+}
+
+.dq-shape-card {
+    border: 1px solid var(--bs-border-color);
+    border-radius: 0.375rem;
+    padding: 0.625rem 0.75rem;
+    transition: border-color 0.15s, box-shadow 0.15s;
+}
+
+.dq-shape-card:hover {
+    border-color: var(--bs-primary);
+    box-shadow: 0 0 0 0.15rem rgba(var(--bs-primary-rgb), 0.1);
+}
+
+.dq-shacl-preview {
+    background: var(--bs-gray-100);
+    border: 1px solid var(--bs-border-color);
+    max-height: 240px;
+    overflow-y: auto;
+    white-space: pre-wrap;
+    word-break: break-all;
+}
+
+#dqShaclEditor {
+    font-size: 0.8rem;
+    background: var(--bs-gray-100);
+    resize: vertical;
+    min-height: 22rem;
+}
+
+#dqTabs .badge {
+    font-size: 0.65rem;
+}

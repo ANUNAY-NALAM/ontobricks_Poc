@@ -1,0 +1,136 @@
+---
+name: Code Style and Structure
+priority: 80
+scope:
+  globs: ["src/**"]
+  languages: ["python", "javascript"]
+---
+
+### Code Style and Structure
+
+**English-only artifacts (always, regardless of the user's language)**
+
+Write these in **English**. Never French or any other language. If you touch
+non-English text in one of these places, rewrite it in English and keep the
+meaning.
+
+- **Code comments and docstrings** — `#` / `//` / `/* */` / `<!-- -->` / `--`
+  in Python, JS, CSS, HTML, SQL, shell, YAML, TOML.
+- **`/changelogs/`** — titles, `Context:`, per-file lines, the whole section.
+  The conversation language does not change this.
+- **Logs** — `logger.*` message templates (and any other operator-facing log
+  line in code). Format stays `%-style` (see Logging Security below).
+- **Audit trail** — any string persisted or displayed as review/audit history:
+  default comments, AI insights saved to the trail, change-audit event text
+  in code or tests.
+- **Traces** — MLflow spans, eval traces, and similar telemetry descriptions.
+- **Agent notes** — commit messages, review output, PLAN.md / SPEC.md prose.
+
+Prefer a clear identifier over a comment that merely translates the next
+line. Comments explain *why*, not *what*.
+
+This does **not** force user-facing UI strings into English; product copy
+follows existing localisation. It **does** apply to everything listed above.
+
+**Backend (Python/FastAPI)**
+
+- Follow a layered structure: routes (HTTP) → domain classes (`back/objects`) → core infrastructure (`back/core`).
+- Use `def` for pure functions and `async def` for asynchronous operations (FastAPI route handlers, SDK calls).
+- **Type Hints**: Use Python type hints extensively.
+- **RORO Pattern**: API handlers follow "Receive an Object, Return an Object".
+- **Simplest code wins** (`.cursor/01 §Key Principles`): the most direct design that a reviewer understands in one read beats a clever or "future-proof" one.
+- **Class-first policy**: Encapsulate behaviour in classes, not loose module-level functions. One public class per file, named in PascalCase matching the class name, one purpose per class, within the size budget — full rules in `.cursor/07 §Class-First Policy`.
+
+- **Error Handling**:
+  - Always raise from the `OntoBricksError` hierarchy, never return `{'success': False, ...}` or bare `HTTPException`.
+  - Use the right subclass: `ValidationError` (400), `NotFoundError` (404), `AuthorizationError` (403), `ConflictError` (409), `InfrastructureError` (502).
+  - Never expose `str(e)` to clients. Put safe descriptions in `message`; internal details in `detail`.
+  - Services must not catch-and-swallow. Let errors propagate to the global handler.
+  - Guard clauses and early returns are preferred.
+
+- **Logging Security**:
+  - NEVER use f-strings or `.format()` in logging statements with dynamic variables.
+  - Always use %-style formatting: `logger.error("Error for user %s", user_email, exc_info=True)`.
+  - Log message templates are **English** (see §English-only artifacts).
+  - Never use `print()` — always use `from back.core.logging import get_logger`.
+
+- **Dependency Injection**:
+  - Use FastAPI `Depends` for wiring (sessions, services, auth), not core business logic.
+  - Session management: simplify and centralize; minimize session variables.
+
+- **Route patterns**:
+  - HTML route files (`front/routes/`) serve `TemplateResponse` only — no business logic, no JSON.
+  - Internal API handlers (`api/routers/internal/`) return JSON and delegate to domain classes.
+  - External API endpoints (`api/routers/v1.py`, etc.) are stateless REST.
+
+- **Refactoring vocabulary**:
+  - When refactoring, use Martin Fowler's named refactorings: Extract Function, Extract Class, Introduce Parameter Object, Move Function, etc.
+  - Work in small, reversible steps. Keep code runnable and testable after every step.
+
+- **Internal API handler pattern** (preferred):
+  ```python
+  # api/routers/internal/mapping.py — JSON only
+  from back.objects.mapping import Mapping
+
+  @router.post("/entity/add")
+  async def add_entity_mapping(request: Request, session_mgr = Depends(get_session_manager)):
+      data = await request.json()
+      domain = get_domain(session_mgr)
+      _, new_mapping = Mapping(domain).add_or_update_entity_mapping(data)
+      return {'success': True, 'mapping': new_mapping}
+  ```
+- **Frontend HTML handler pattern:**
+  ```python
+  # front/routes/mapping.py — HTML only
+  @router.get("/", response_class=HTMLResponse, include_in_schema=False)
+  async def mapping_page(request: Request):
+      return templates.TemplateResponse(request, "mapping.html")
+  ```
+
+### Code Smells and Preferred Refactorings
+
+When refactoring, explicitly name smells and apply suitable refactorings from Fowler's catalog, adapted to FastAPI and Python.
+
+- **Long route handlers** (`@router.get/post/...`):
+  - Extract Function/Method to move business logic into the domain class in `back/objects/`.
+  - Introduce Explaining Variable for complex expressions or conditions.
+- **Large "god" services or utility modules:**
+  - Extract Class or Extract Module by domain.
+  - Move Function closer to the data or concept it operates on.
+- **Middle Man** (a facade whose methods only forward to another class):
+  - Remove Middle Man — callers import the real class.
+- **Refused Bequest** (a subclass overriding most of its base):
+  - Extract Superclass / introduce an intermediate base so each subclass inherits only what it uses.
+- **Same loop or flow copied across siblings** (agents, build phases, checks):
+  - Form Template Method in a base class; subclasses implement only the varying steps.
+- **`if/elif` ladder on a kind or type:**
+  - Replace Conditional with Polymorphism (one strategy class per branch).
+- **Speculative Generality** (hooks, parameters, layers "for later"):
+  - Inline Class / Remove Parameter. The simplest code that works today wins.
+- **Repeated request/response boilerplate:**
+  - Extract Function for common response building, error mapping, or conversion logic.
+  - Replace Magic Number/String with named constants for status codes, error codes, and paths.
+- **Data clumps / long parameter lists:**
+  - Introduce Parameter Object (Pydantic model or dataclass).
+  - Replace Parameter with Query when values can be derived from an existing object.
+- **Tight coupling between routes and ORM models:**
+  - Introduce Pydantic schemas for input/output and map explicitly to/from ORM models.
+  - Encapsulate Field / Encapsulate Collection instead of exposing ORM internals.
+
+**Frontend (HTML/CSS/JS)**
+
+- HTML templates use Jinja2 with `base.html` and partial templates for modularity.
+- Templates must NOT contain inline CSS or JavaScript.
+- Treat the OntoViz JS/CSS as a reusable library across pages.
+- Put shared, reusable front-end code (CSS, JS, images) under `front/static/`.
+- **Never use native browser dialogs** (`alert()`, `confirm()`, `prompt()`) for
+  user interaction. Use the application's modal helpers instead — `showConfirmDialog`
+  / `showDeleteConfirm` for confirmations (e.g. deletions) and `showNotification`
+  for messages (both in `front/static/global/js/utils.js`). This keeps dialogs
+  consistent, styled, and non-blocking across the app.
+
+**JavaScript extraction procedure** (when moving inline JS out of templates):
+1. If a JS file with the same area name does not exist, create it in `src/front/static/<area>/js/` (e.g., `mapping`, `domain`, `ontology`).
+2. Move the JavaScript code into that file.
+3. Remove the moved JavaScript from the HTML template and add a `<script src="...">` reference to the new JS file.
+Apply the same procedure for inline CSS → `src/front/static/<area>/css/`.
